@@ -223,37 +223,50 @@ def _is_informative_end_read(read: pysam.AlignedSegment, end_kind: str) -> bool:
 def _count_softclip_end_features(
     read: pysam.AlignedSegment, rna_strand: str
 ) -> Tuple[bool, int]:
-    """Detect untemplated 5'-cap G addition and untemplated 3'-poly(A) soft-clip length."""
+    """Detect untemplated 5'-cap G addition and 3'-poly(A) tail length (from soft-clips or BAM poly(A) tags)."""
     cigar = read.cigartuples
     seq = read.query_sequence
-    if not cigar or not seq or rna_strand not in ("+", "-"):
+    if not cigar or rna_strand not in ("+", "-"):
         return False, 0
 
     has_cap_g = False
     polya_len = 0
 
-    if rna_strand == "+":
-        # Biological 5' is left (cigar[0]), biological 3' is right (cigar[-1])
-        if cigar[0][0] == 4 and 1 <= cigar[0][1] <= 3:
-            clip5 = seq[: cigar[0][1]].upper()
-            if clip5.endswith("G"):
-                has_cap_g = True
-        if cigar[-1][0] == 4 and cigar[-1][1] >= 4:
-            clip3 = seq[-cigar[-1][1] :].upper()
-            a_cnt = clip3.count("A")
-            if a_cnt >= max(4, int(0.8 * len(clip3))):
-                polya_len = a_cnt
-    else:
-        # Biological 5' is genomic right (cigar[-1], complement C -> RNA G), biological 3' is genomic left (cigar[0], complement T -> RNA A)
-        if cigar[-1][0] == 4 and 1 <= cigar[-1][1] <= 3:
-            clip5 = seq[-cigar[-1][1] :].upper()
-            if clip5.startswith("C"):
-                has_cap_g = True
-        if cigar[0][0] == 4 and cigar[0][1] >= 4:
-            clip3 = seq[: cigar[0][1]].upper()
-            t_cnt = clip3.count("T")
-            if t_cnt >= max(4, int(0.8 * len(clip3))):
-                polya_len = t_cnt
+    if seq:
+        if rna_strand == "+":
+            # Biological 5' is left (cigar[0]), biological 3' is right (cigar[-1])
+            if cigar[0][0] == 4 and 1 <= cigar[0][1] <= 3:
+                clip5 = seq[: cigar[0][1]].upper()
+                if clip5.endswith("G"):
+                    has_cap_g = True
+            if cigar[-1][0] == 4 and cigar[-1][1] >= 4:
+                clip3 = seq[-cigar[-1][1] :].upper()
+                a_cnt = clip3.count("A")
+                if a_cnt >= max(4, int(0.8 * len(clip3))):
+                    polya_len = a_cnt
+        else:
+            # Biological 5' is genomic right (cigar[-1], complement C -> RNA G), biological 3' is genomic left (cigar[0], complement T -> RNA A)
+            if cigar[-1][0] == 4 and 1 <= cigar[-1][1] <= 3:
+                clip5 = seq[-cigar[-1][1] :].upper()
+                if clip5.startswith("C"):
+                    has_cap_g = True
+            if cigar[0][0] == 4 and cigar[0][1] >= 4:
+                clip3 = seq[: cigar[0][1]].upper()
+                t_cnt = clip3.count("T")
+                if t_cnt >= max(4, int(0.8 * len(clip3))):
+                    polya_len = t_cnt
+
+    # Check basecaller / Iso-Seq / Dorado poly(A) tail length BAM tags (pt:i:, tl:i:, pa:f:, pA:i:)
+    if polya_len < 5:
+        for tag_name in ("pt", "tl", "pa", "pA"):
+            if read.has_tag(tag_name):
+                try:
+                    tval = float(read.get_tag(tag_name))  # type: ignore[arg-type]
+                    if tval >= 5.0:
+                        polya_len = max(polya_len, int(round(tval)))
+                        break
+                except (TypeError, ValueError):
+                    continue
 
     return has_cap_g, polya_len
 

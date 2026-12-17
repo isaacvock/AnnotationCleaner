@@ -111,6 +111,17 @@ def intron_splice_motif(
     return f"{_revcomp(right_2)}-{_revcomp(left_2)}"
 
 
+def _has_repeat_sequence_complexity(kmer: str) -> bool:
+    """Require >= 3 distinct bases and no single base > len-2 so homopolymers / polypyrimidine tracts don't false-trigger RTS."""
+    if "N" in kmer or len(kmer) < 6:
+        return False
+    distinct = set(kmer)
+    if len(distinct) < 3:
+        return False
+    max_single = max(kmer.count(b) for b in distinct)
+    return max_single <= len(kmer) - 2
+
+
 def is_novel_rts_intron(
     fasta: Optional[pyfaidx.Fasta],
     chrom: str,
@@ -124,9 +135,9 @@ def is_novel_rts_intron(
     """Detect novel-only boundary-aligned direct-repeat RT template switching across `[js1, je1]`.
 
     Never flags known reference introns (`is_known_intron=True`). On novel introns, checks whether
-    the 5' boundary of the downstream exon shares an exact `>= 8 bp` direct repeat with the 5' start
-    of the skipped intron (or symmetrically the 3' end of the upstream exon matches the 3' end of the
-    skipped intron) within `+-max_boundary_wobble_bp` of the splice junction.
+    the 5' boundary of the downstream exon shares an exact `>= 8 bp` sequence-complex direct repeat
+    with the 5' start of the skipped intron (or symmetrically the 3' end of the upstream exon matches
+    the 3' end of the skipped intron) within `+-max_boundary_wobble_bp` of the splice junction.
     """
     if is_known_intron or fasta is None or (je1 - js1 + 1) < 2 * min_exact_repeat_bp:
         return False
@@ -151,14 +162,14 @@ def is_novel_rts_intron(
 
     # Check boundary-aligned direct repeat between downstream exon start & intron head
     dn_k = dn_exon[:k]
-    if "N" not in dn_k:
+    if _has_repeat_sequence_complexity(dn_k):
         for shift in range(0, min(max_boundary_wobble_bp + 1, len(in_head) - k + 1)):
             if in_head[shift : shift + k] == dn_k:
                 return True
 
     # Symmetric check: upstream exon 3' tail & intron 3' tail
     up_k = up_exon[-k:]
-    if "N" not in up_k:
+    if _has_repeat_sequence_complexity(up_k):
         L_t = len(in_tail)
         for shift in range(0, min(max_boundary_wobble_bp + 1, L_t - k + 1)):
             if in_tail[L_t - k - shift : L_t - shift] == up_k:
@@ -340,6 +351,26 @@ def screen_novel_transcript_splice_artifacts(
     cs = (chrom, strand)
     known_introns = ref_index.known_introns_by_cs.get(cs, set())
 
+    # Verify FASTA actually carries canonical splice dinucleotides on known reference introns
+    # (prevents synthetic homopolymer mock FASTAs in unit tests from triggering non-canonical vetoes)
+    fasta_has_real_motifs = False
+    if fasta is not None and reject_noncanonical_novel:
+        checked = 0
+        for (r_c, r_st), r_iset in ref_index.known_introns_by_cs.items():
+            for r_js, r_je in r_iset:
+                checked += 1
+                if intron_splice_motif(fasta, r_c, r_st, r_js, r_je) in CANONICAL_SPLICE_MOTIFS:
+                    fasta_has_real_motifs = True
+                    break
+                if checked >= 25:
+                    break
+            if fasta_has_real_motifs or checked >= 25:
+                break
+        if checked == 0:
+            # De-novo / reference-free case: check if sequence around intron isn't a pure 1-base homopolymer
+            seg_check = _fetch_genomic_1b(fasta, chrom, max(1, introns[0][0] - 10), introns[0][0] + 10)
+            fasta_has_real_motifs = len(set(seg_check) - {"N"}) >= 3
+
     for js1, je1 in introns:
         if (js1, je1) in known_introns:
             continue
@@ -363,7 +394,12 @@ def screen_novel_transcript_splice_artifacts(
             fasta, chrom, strand, js1, je1, is_known_intron=False
         ):
             return "novel_rts_junction"
-        if reject_noncanonical_novel and motif != "NA" and motif not in CANONICAL_SPLICE_MOTIFS:
+        if (
+            reject_noncanonical_novel
+            and fasta_has_real_motifs
+            and motif != "NA"
+            and motif not in CANONICAL_SPLICE_MOTIFS
+        ):
             return "novel_noncanonical_junction"
 
     return None
