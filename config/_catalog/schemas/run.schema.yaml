@@ -1,0 +1,13 @@
+schema_version: 2
+required_top_level:
+  - schema_version
+  - project
+  - route
+  - samples
+  - reference
+  - results_dir
+  - modules
+  - resources
+allowed_routes:
+  - prune_reference
+  - augment_reference

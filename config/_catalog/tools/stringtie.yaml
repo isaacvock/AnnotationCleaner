@@ -1,0 +1,34 @@
+# StringTie3 per-sample transcriptome assembly settings.
+# AnnotationCleaner supplies -G (when guided), --rf/--fr (from sample strandedness),
+# -L or --mix (for long/mixed assemblies), -p <threads>, -o <out.gtf>, and --ptf
+# automatically when StringTie >= 3.0.4 and 5'/3'-end peaks are present.
+# Docs: https://ccb.jhu.edu/software/stringtie/index.shtml?t=manual
+tool: stringtie
+version: "1"
+
+# Leave blank to use `stringtie` on PATH (Bioconda stringtie>=3.0.3), or set an
+# explicit path to a compiled StringTie v3.0.4 binary.
+binary: ""
+
+params:
+  short_read:
+    min_isoform_frac: 0.03
+    min_bundle_cov: 1.5
+    min_anchor_len: 10
+    min_junc_cov: 2
+    min_tx_len: 200
+  long_read:
+    min_isoform_frac: 0.02
+    min_bundle_cov: 1.5
+    splice_error_window: 25
+    min_tx_len: 200
+  mixed:
+    min_isoform_frac: 0.02
+    min_bundle_cov: 1.5
+    min_tx_len: 200
+
+extra:
+  short_read: ""
+  long_read: ""
+  mixed: ""
+  merge: ""

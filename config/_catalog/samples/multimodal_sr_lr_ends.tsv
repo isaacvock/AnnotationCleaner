@@ -1,0 +1,9 @@
+# Multimodal sample manifest supporting short_rna, long_rna, end_5p (TSS), and end_3p (CPAS) data.
+# When a short_rna and long_rna sample share the same non-empty `pair_group` and assembly.mode is
+# `auto` or `mixed`, StringTie runs `--mix <short.bam> <long.bam>` on that pair automatically.
+sample_id	condition	assay_role	pair_group	bam	fastq_1	fastq_2	sj_tab	strandedness
+WT_sr1	WT	short_rna	WT_1	path/to/WT_sr1.bam			path/to/WT_sr1.SJ.out.tab	reverse
+WT_sr2	WT	short_rna	WT_2	path/to/WT_sr2.bam			path/to/WT_sr2.SJ.out.tab	reverse
+WT_lr1	WT	long_rna	WT_1	path/to/WT_ont1.bam				forward
+WT_3p1	WT	end_3p		path/to/WT_quantseq1.bam				forward
+WT_5p1	WT	end_5p		path/to/WT_stripeseq1.bam				forward

@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "annotcleaner"
+version = "2.0.0"
+description = "JCC-guided transcriptome annotation pruning, StringTie3 augmentation, and 5'/3'-end refinement"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pandas>=2.1",
+    "numba>=0.59",
+    "pysam>=0.22",
+    "pyfaidx>=0.8",
+    "PyYAML>=6.0",
+    "matplotlib>=3.8",
+    "fastjcc>=0.1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+annotcleaner = "annotcleaner.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["workflow"]
+include = ["annotcleaner*", "lib*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["workflow", "workflow/lib"]
+addopts = "-q"

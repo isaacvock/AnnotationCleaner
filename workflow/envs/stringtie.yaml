@@ -3,4 +3,4 @@ channels:
   - bioconda
   - nodefaults
 dependencies:
-  - stringtie=3.0.0
+  - stringtie >=3.0.3

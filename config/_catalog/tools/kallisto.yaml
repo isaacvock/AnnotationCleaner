@@ -1,0 +1,12 @@
+# kallisto FASTQ quantification settings (used only when quantification.engine: kallisto).
+# Docs: https://pachterlab.github.io/kallisto/manual
+tool: kallisto
+version: "1"
+
+params:
+  single_fragment_length: 200
+  single_fragment_sd: 30
+
+extra:
+  index: ""
+  quant: ""

@@ -1,0 +1,7 @@
+schema_version: 2
+required_fields:
+  - name
+  - fasta
+  - gtf
+optional_fields:
+  - catalog_gtf

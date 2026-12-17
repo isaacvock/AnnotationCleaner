@@ -1,0 +1,24 @@
+schema_version: 2
+required_columns:
+  - sample_id
+  - condition
+  - assay_role
+  - bam
+  - strandedness
+optional_columns:
+  - pair_group
+  - fastq_1
+  - fastq_2
+  - sj_tab
+allowed_assay_roles:
+  - short_rna
+  - long_rna
+  - end_5p
+  - end_3p
+allowed_strandedness:
+  - reverse
+  - forward
+  - unstranded
+  - yes
+  - no
+  - auto

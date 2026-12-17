@@ -1,0 +1,12 @@
+# samtools settings for BAM sorting, indexing, and one-time read-name collation
+# (used by Salmon >= 2.8 genome-BAM projection).
+# Docs: https://www.htslib.org/doc/samtools.html
+tool: samtools
+version: "1"
+
+params:
+  sort_mem_per_thread: "2G"
+
+extra:
+  sort: ""
+  collate: ""

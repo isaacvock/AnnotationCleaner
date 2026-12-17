@@ -1,0 +1,19 @@
+# Shared hg38 reference configuration for AnnotationCleaner.
+# Required paths intentionally start blank: set the local FASTA and GTF files.
+reference:
+  name: hg38
+
+  # REQUIRED: Genome reference FASTA (needed for Salmon genome-BAM bias correction,
+  # fastJCC sequence/bias modeling, and 5'/3'-end motif/internal-priming checks).
+  fasta:
+
+  # REQUIRED: Starting reference GTF.
+  #   - For Route A (prune_reference): comprehensive GTF (e.g. full GENCODE / Ensembl).
+  #   - For Route B (augment_reference): clean high-confidence GTF (e.g. MANE or primary_strict).
+  gtf:
+
+  # OPTIONAL (Recommended for Route B): Comprehensive catalog GTF (e.g. full GENCODE v50).
+  # When provided in Route B, any novel StringTie transcript whose exact ordered intron
+  # chain matches a transcript in catalog_gtf inherits its official transcript_id, gene_id,
+  # gene_name, biotype, and verified CDS while still allowing 5'/3' UTR refinement.
+  catalog_gtf:

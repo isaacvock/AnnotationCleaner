@@ -1,0 +1,21 @@
+# Salmon (>= 2.8 Rust rewrite) quantification settings.
+# In `salmon_bam` mode (default), AnnotationCleaner runs `samtools collate` once per
+# sample and invokes `salmon quant -a <collated.bam> --annotation <stage.gtf> --genome <fasta>`.
+# In `salmon_fastq` mode, AnnotationCleaner extracts stage transcripts and runs
+# `salmon index` + `salmon quant -i <idx> -1/-2/-r`.
+# Docs: https://salmon.readthedocs.io/en/latest/salmon.html
+tool: salmon
+version: "1"
+
+params:
+  # `auto` maps sample strandedness (`reverse` -> ISR/SR, `forward` -> ISF/SF, `unstranded` -> IU/U)
+  # or passes `A` when sample strandedness is `auto`.
+  library_type: auto
+  seq_bias: true
+  gc_bias: true
+  pos_bias: true
+  use_em: false
+
+extra:
+  index: ""
+  quant: ""

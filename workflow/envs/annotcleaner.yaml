@@ -1,0 +1,14 @@
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python >=3.11
+  - numpy >=1.26
+  - scipy >=1.11
+  - pandas >=2.1
+  - numba >=0.59
+  - pysam >=0.22
+  - pyfaidx >=0.8
+  - pyyaml >=6.0
+  - matplotlib-base >=3.8

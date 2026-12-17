@@ -1,0 +1,118 @@
+# Route B recipe: Full multimodal augmentation combining short_rna, optional long_rna,
+# dedicated end_5p (TSS) and/or end_3p (CPAS) libraries, catalog_gtf CDS rescue,
+# and 3-stage fastJCC closed-loop surgery.
+schema_version: 2
+
+created_from:
+  route: augment_reference
+  recipe: clean_multimodal
+  version: 1
+
+project:
+  name: example_project
+  run_name: "{{RUN_NAME}}"
+
+route: augment_reference
+samples: config/samples/{{RUN_NAME}}.tsv
+reference: config/references/{{GENOME}}.yaml
+results_dir: results/{{RUN_NAME}}
+seed: 42
+
+modules:
+  end_calling:
+    enabled: true
+    use_long_read_ends: true
+    five_prime:
+      coverage_cutoff: 5
+      cluster_distance_bp: 50
+      min_cluster_reads: 20
+      min_fraction_usage: 0.05
+      gene_extension_bp: 1000
+      false_tso_ggg_len: 4
+    three_prime:
+      coverage_cutoff: 5
+      cluster_distance_bp: 100
+      min_cluster_reads: 25
+      min_fraction_usage: 0.05
+      gene_extension_bp: 5000
+      false_polya_len: 7
+      require_cpa_motif: false
+    attribution:
+      min_covariation_r2: 0.60
+      min_secondary_tandem_usage: 0.10
+      max_tandem_isoforms_per_end: 2
+
+  assembly:
+    enabled: true
+    mode: auto
+    use_reference_guide: true
+    promote_from_catalog: true
+    merger:
+      engine: native
+      min_support: auto
+      path_mode: shared
+      min_piece_support: 2
+      min_support_5p: 2
+      min_support_3p: 2
+      slop_bp_5p: 100
+      slop_bp_3p: 250
+      set_overlap: 0.80
+      guide_policy: both
+      allow_fusions: false
+      allow_cds_bridges: false
+
+  pruning:
+    enabled: true
+    exon_bin_size_bp: 100
+    intron_bin_size_bp: 300
+    fdr: 0.05
+    coverage_floor: 2.0
+    intronic_mad_factor: 1.5
+    prior_var: 2.0
+    disp_slope: 5.0
+    disp_intercept: 0.01
+    min_condition_replicate_frac: 0.50
+    min_unique_sj_reads: 2
+    min_gene_sj_for_unique_prune: 15
+    collapse_contained_subchains: true
+    unexpressed_genes: keep_all
+
+  quantification:
+    enabled: true
+    engine: salmon_bam
+
+  jcc_evaluation:
+    enabled: true
+    effect_gamma: 0.20
+    hard_effect_gamma: 0.40
+    mm_frac_threshold: 0.25
+    min_overhang: 3
+    block_size: 4
+    max_train_genes: 200
+    plot: true
+
+  posthoc_surgery:
+    enabled: true
+    jcc_trigger_threshold: 0.20
+    quant_gap_threshold: 0.12
+    pelt_penalty: 12.0
+    min_step_drop_ratio: 4.0
+    min_tail_trim_bp: 75
+    ghost_junc_z_cutoff: -3.0
+    starved_junc_z_cutoff: 3.0
+    defuse_readthrough: true
+    rescue_missing_catalog_sjs: true
+    novel_sj_rescue_frac: 0.15
+    require_monotonic_jcc: true
+
+resources:
+  samtools_sort: {threads: 8, mem_mb: 16000, runtime_min: 180}
+  samtools_collate: {threads: 8, mem_mb: 16000, runtime_min: 180}
+  bam_digest: {threads: 8, mem_mb: 16000, runtime_min: 180}
+  end_calling: {threads: 4, mem_mb: 12000, runtime_min: 120}
+  stringtie: {threads: 12, mem_mb: 16000, runtime_min: 180}
+  merge_assemblies: {threads: 4, mem_mb: 12000, runtime_min: 120}
+  salmon: {threads: 8, mem_mb: 16000, runtime_min: 180}
+  kallisto: {threads: 8, mem_mb: 16000, runtime_min: 180}
+  fastjcc: {threads: 8, mem_mb: 16000, runtime_min: 120}
+  posthoc_surgery: {threads: 8, mem_mb: 16000, runtime_min: 120}
