@@ -100,6 +100,59 @@ class EndPeakCatalog:
                     f"{pk.total_reads}\t{pk.strand}\t.\t{attr_s}\n"
                 )
 
+    def save_json(self, output_path: str | Path) -> None:
+        import json
+        from dataclasses import asdict
+
+        p = Path(output_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "tss_by_gene": {
+                g: [asdict(pk) for pk in plist] for g, plist in self.tss_by_gene.items()
+            },
+            "cpas_by_gene": {
+                g: [asdict(pk) for pk in plist] for g, plist in self.cpas_by_gene.items()
+            },
+            "direct_intron_links": [
+                {
+                    "key": list(k),
+                    "introns": [[is1, ie1, cnt] for (is1, ie1), cnt in imap.items()],
+                }
+                for k, imap in self.direct_intron_links.items()
+            ],
+        }
+        p.write_text(json.dumps(payload), encoding="utf-8")
+
+    @classmethod
+    def load_json(cls, input_path: str | Path) -> "EndPeakCatalog":
+        import json
+
+        data = json.loads(Path(input_path).read_text(encoding="utf-8"))
+        tss = {
+            g: [CalledEndPeak(**d) for d in plist]
+            for g, plist in data.get("tss_by_gene", {}).items()
+        }
+        cpas = {
+            g: [CalledEndPeak(**d) for d in plist]
+            for g, plist in data.get("cpas_by_gene", {}).items()
+        }
+        dlinks: Dict[Tuple[str, str, str, int], Dict[Tuple[int, int], int]] = {}
+        for item in data.get("direct_intron_links", []):
+            k = item["key"]
+            ktup = (str(k[0]), str(k[1]), str(k[2]), int(k[3]))
+            dlinks[ktup] = {(int(x[0]), int(x[1])): int(x[2]) for x in item["introns"]}
+        rows = [
+            {k: v for k, v in pk.__dict__.items() if k != "sample_counts"}
+            for plist in list(tss.values()) + list(cpas.values())
+            for pk in plist
+        ]
+        return cls(
+            tss_by_gene=tss,
+            cpas_by_gene=cpas,
+            direct_intron_links=dlinks,
+            all_peaks_df=pd.DataFrame(rows),
+        )
+
 
 def _fetch_tx_oriented_window(
     fasta: pyfaidx.Fasta,

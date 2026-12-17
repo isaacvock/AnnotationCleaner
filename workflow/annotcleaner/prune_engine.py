@@ -1,0 +1,415 @@
+"""Evidence-gated structural isoform pruning and pre-mRNA terminal trimming (Route A & post-merge novel cleanup)."""
+
+from __future__ import annotations
+
+import collections
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+import pandas as pd
+
+from .bam_digest import SampleBamDigest
+from .gtf_graph import GeneLocus, TranscriptModel, TranscriptomeGTF
+from .intronic_eb import ExonBinSupportResult, evaluate_cohort_intronic_background
+
+
+def _is_strict_subchain_fragment(
+    frag: TranscriptModel, container: TranscriptModel, end_slop_bp: int = 25
+) -> bool:
+    """True when `frag` is a strict sub-structure of `container` without distinct splice sites or extended ends."""
+    if frag.transcript_id == container.transcript_id:
+        return False
+    if not frag.is_multi_exon and container.is_multi_exon:
+        # Single-exon fragment contained within one exon of a multi-exon transcript
+        return any(
+            (es - end_slop_bp) <= frag.start and frag.end <= (ee + end_slop_bp)
+            for es, ee in container.exons
+        )
+    if not frag.is_multi_exon and not container.is_multi_exon:
+        return (
+            frag.spliced_length < container.spliced_length
+            and (container.start - end_slop_bp) <= frag.start
+            and frag.end <= (container.end + end_slop_bp)
+        )
+    if frag.is_multi_exon and not container.is_multi_exon:
+        return False
+
+    n_f = len(frag.introns)
+    n_c = len(container.introns)
+    if n_f >= n_c:
+        return False
+
+    first_i = frag.introns[0]
+    for off in range(n_c - n_f + 1):
+        if container.introns[off] == first_i and container.introns[off : off + n_f] == frag.introns:
+            c_first_ex = container.exons[off]
+            c_last_ex = container.exons[off + n_f]
+            if (
+                frag.exons[0][0] >= c_first_ex[0] - end_slop_bp
+                and frag.exons[-1][1] <= c_last_ex[1] + end_slop_bp
+            ):
+                return True
+    return False
+
+
+def _trim_tx_against_bin_support(
+    tx: TranscriptModel,
+    tx_bins: List[Tuple[int, int, bool]],
+) -> Tuple[TranscriptModel, int, int]:
+    """Trim unsupported 5'/3' terminal exonic bins without crossing splice sites or cutting into an intact CDS."""
+    if not tx_bins:
+        return tx, 0, 0
+    supported_bins = [(bs, be) for bs, be, sup in tx_bins if sup]
+    if not supported_bins:
+        return tx, 0, 0
+
+    min_sup_start = min(b[0] for b in supported_bins)
+    max_sup_end = max(b[1] for b in supported_bins)
+
+    # Clamp to preserve all splice sites
+    if tx.is_multi_exon:
+        min_sup_start = min(min_sup_start, tx.exons[0][1])
+        max_sup_end = max(max_sup_end, tx.exons[-1][0])
+
+    # Clamp to preserve verified CDS if present
+    if tx.cds_genomic_range is not None:
+        min_sup_start = min(min_sup_start, tx.cds_genomic_range[0])
+        max_sup_end = max(max_sup_end, tx.cds_genomic_range[1])
+
+    new_start = max(tx.start, min_sup_start)
+    new_end = min(tx.end, max_sup_end)
+    if new_end <= new_start or (new_start == tx.start and new_end == tx.end):
+        return tx, 0, 0
+
+    if tx.strand == "+":
+        trim_5p = new_start - tx.start
+        trim_3p = tx.end - new_end
+        updated = tx.with_updated_ends(
+            new_five_prime=new_start,
+            new_three_prime=new_end,
+            extra_updates={"premRNA_trimmed": f"5p:{trim_5p},3p:{trim_3p}"},
+        )
+    else:
+        trim_5p = tx.end - new_end
+        trim_3p = new_start - tx.start
+        updated = tx.with_updated_ends(
+            new_five_prime=new_end,
+            new_three_prime=new_start,
+            extra_updates={"premRNA_trimmed": f"5p:{trim_5p},3p:{trim_3p}"},
+        )
+    return updated, trim_5p, trim_3p
+
+
+def prune_transcriptome_against_evidence(
+    gtf: TranscriptomeGTF,
+    digests: Sequence[SampleBamDigest],
+    sample_conditions: Dict[str, str],
+    eb_result: Optional[ExonBinSupportResult] = None,
+    protect_guides: bool = False,
+    exon_bin_size_bp: int = 100,
+    intron_bin_size_bp: int = 300,
+    fdr: float = 0.05,
+    coverage_floor: float = 2.0,
+    intronic_mad_factor: float = 1.5,
+    prior_var: float = 2.0,
+    disp_slope: float = 5.0,
+    disp_intercept: float = 0.01,
+    min_condition_replicate_frac: float = 0.50,
+    min_unique_sj_reads: int = 2,
+    min_gene_sj_for_unique_prune: int = 15,
+    collapse_contained_subchains: bool = True,
+    unexpressed_genes: str = "keep_canonical",
+) -> Tuple[TranscriptomeGTF, pd.DataFrame, ExonBinSupportResult]:
+    """Prune unsupported isoforms and trim pre-mRNA terminal overhangs across a multi-sample cohort."""
+    if eb_result is None:
+        eb_result = evaluate_cohort_intronic_background(
+            gtf=gtf,
+            digests=digests,
+            sample_conditions=sample_conditions,
+            exon_bin_size_bp=exon_bin_size_bp,
+            intron_bin_size_bp=intron_bin_size_bp,
+            fdr=fdr,
+            coverage_floor=coverage_floor,
+            intronic_mad_factor=intronic_mad_factor,
+            prior_var=prior_var,
+            disp_slope=disp_slope,
+            disp_intercept=disp_intercept,
+            min_condition_replicate_frac=min_condition_replicate_frac,
+        )
+
+    # Aggregate max single-sample and sum cohort unique+mm spliced reads per intron
+    sj_max_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
+    sj_sum_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
+    for dig in digests:
+        for (chrom, js, je, st), (u_cnt, m_cnt) in dig.sj_table.items():
+            tot = u_cnt + 0.5 * m_cnt
+            if st in ("+", "-"):
+                k = (chrom, js, je, st)
+                if tot > sj_max_by_intron[k]:
+                    sj_max_by_intron[k] = tot
+                sj_sum_by_intron[k] += tot
+            else:
+                for s_char in ("+", "-"):
+                    k = (chrom, js, je, s_char)
+                    if tot > sj_max_by_intron[k]:
+                        sj_max_by_intron[k] = tot
+                    sj_sum_by_intron[k] += tot
+
+    new_genes: Dict[str, GeneLocus] = {}
+    audit_rows: List[Dict[str, object]] = []
+
+    for gid, gloc in gtf.genes.items():
+        gbins = eb_result.gene_bins.get(gid, [])
+        has_supported_bin = any(b[4] for b in gbins)
+
+        gene_introns: Set[Tuple[int, int]] = {
+            intr for tx in gloc.transcripts for intr in tx.introns
+        }
+        gene_total_sj = sum(
+            sj_sum_by_intron.get((gloc.chrom, js, je, gloc.strand), 0.0)
+            for js, je in gene_introns
+        )
+        is_expressed = has_supported_bin or (gene_total_sj >= float(min_unique_sj_reads))
+
+        if not is_expressed:
+            pol = unexpressed_genes.strip().lower()
+            if pol == "drop":
+                for tx in gloc.transcripts:
+                    audit_rows.append(
+                        {
+                            "gene_id": gid,
+                            "transcript_id": tx.transcript_id,
+                            "action": "pruned",
+                            "reason": "unexpressed_gene_dropped",
+                            "trim_5p_bp": 0,
+                            "trim_3p_bp": 0,
+                        }
+                    )
+                continue
+            if pol == "keep_all" or protect_guides:
+                new_genes[gid] = gloc
+                continue
+            # Default: keep_canonical
+            canon = gloc.canonical_transcript()
+            for tx in gloc.transcripts:
+                if tx.transcript_id != canon.transcript_id:
+                    audit_rows.append(
+                        {
+                            "gene_id": gid,
+                            "transcript_id": tx.transcript_id,
+                            "action": "pruned",
+                            "reason": "unexpressed_non_canonical",
+                            "trim_5p_bp": 0,
+                            "trim_3p_bp": 0,
+                        }
+                    )
+            new_genes[gid] = GeneLocus(
+                gene_id=gid,
+                chrom=gloc.chrom,
+                strand=gloc.strand,
+                transcripts=[canon],
+                gene_name=gloc.gene_name,
+                gene_biotype=gloc.gene_biotype,
+            )
+            continue
+
+        # Map each transcript to its ordered bins `(bs, be, is_supported)`
+        bins_for_tx: Dict[str, List[Tuple[int, int, bool]]] = collections.defaultdict(list)
+        # Also detect retained-intron bins (a bin included in tx A that overlaps an intron of sibling tx B)
+        ri_bins_for_tx: Dict[str, List[Tuple[int, int, bool]]] = collections.defaultdict(list)
+        for _, bs, be, tx_set, is_sup in gbins:
+            overlaps_sibling_intron = any(
+                is1 <= be and ie1 >= bs for is1, ie1 in gene_introns
+            )
+            for tid in tx_set:
+                bins_for_tx[tid].append((bs, be, is_sup))
+                if overlaps_sibling_intron:
+                    ri_bins_for_tx[tid].append((bs, be, is_sup))
+
+        def _tx_evidence_rank(t: TranscriptModel) -> Tuple[int, float, int, Tuple[int, int, int, int, int]]:
+            all_sj_ok = 1
+            min_sj = 1e9 if t.is_multi_exon else 0.0
+            for js, je in t.introns:
+                mx = sj_max_by_intron.get((t.chrom, js, je, t.strand), 0.0)
+                if mx < min_unique_sj_reads:
+                    all_sj_ok = 0
+                if mx < min_sj:
+                    min_sj = mx
+            sup_bp = sum(be - bs + 1 for bs, be, sup in bins_for_tx.get(t.transcript_id, ()) if sup)
+            return (all_sj_ok, min_sj, sup_bp, t.canonical_priority_key())
+
+        best_anchor = max(gloc.transcripts, key=_tx_evidence_rank)
+        has_well_spliced_sibling = (
+            gene_total_sj >= float(min_gene_sj_for_unique_prune)
+            and any(
+                tx.is_multi_exon
+                and all(
+                    sj_max_by_intron.get((tx.chrom, js, je, tx.strand), 0.0) >= min_unique_sj_reads
+                    for js, je in tx.introns
+                )
+                for tx in gloc.transcripts
+            )
+        )
+
+        candidates: List[TranscriptModel] = []
+        for tx in gloc.transcripts:
+            is_guide = protect_guides and tx.extra_attrs.get("cleaner_origin") == "guide"
+            if is_guide:
+                candidates.append(tx)
+                continue
+
+            # 1. Splice-junction support gate
+            if tx.is_multi_exon and has_well_spliced_sibling:
+                unsupported_sj = any(
+                    sj_max_by_intron.get((tx.chrom, js, je, tx.strand), 0.0) < min_unique_sj_reads
+                    for js, je in tx.introns
+                )
+                if unsupported_sj:
+                    audit_rows.append(
+                        {
+                            "gene_id": gid,
+                            "transcript_id": tx.transcript_id,
+                            "action": "pruned",
+                            "reason": "unsupported_splice_junction",
+                            "trim_5p_bp": 0,
+                            "trim_3p_bp": 0,
+                        }
+                    )
+                    continue
+
+            # 2. Unsupported internal / retained-intron exonic region gate
+            tbins = bins_for_tx.get(tx.transcript_id, [])
+            if tbins and not any(b[2] for b in tbins):
+                audit_rows.append(
+                    {
+                        "gene_id": gid,
+                        "transcript_id": tx.transcript_id,
+                        "action": "pruned",
+                        "reason": "all_bins_below_intronic_background",
+                        "trim_5p_bp": 0,
+                        "trim_3p_bp": 0,
+                    }
+                )
+                continue
+
+            # Check retained-intron bins or internal bins between first and last splice sites
+            has_bad_internal = False
+            if tx.transcript_biotype == "retained_intron" or ri_bins_for_tx.get(tx.transcript_id):
+                ri_list = ri_bins_for_tx.get(tx.transcript_id, [])
+                # If >= 50% of the retained-intron bases fail intronic background, it's pre-mRNA noise!
+                bad_ri_bp = sum(be - bs + 1 for bs, be, sup in ri_list if not sup)
+                tot_ri_bp = sum(be - bs + 1 for bs, be, _ in ri_list)
+                if tot_ri_bp >= 40 and bad_ri_bp >= 0.5 * tot_ri_bp:
+                    has_bad_internal = True
+
+            if not has_bad_internal and len(tx.exons) >= 3:
+                # Internal exons (excluding first and last genomic exon)
+                int_min = tx.exons[1][0]
+                int_max = tx.exons[-2][1]
+                internal_bins = [(bs, be, sup) for bs, be, sup in tbins if bs >= int_min and be <= int_max]
+                bad_int_bp = sum(be - bs + 1 for bs, be, sup in internal_bins if not sup)
+                if bad_int_bp >= max(50, exon_bin_size_bp):
+                    has_bad_internal = True
+
+            if has_bad_internal and len(gloc.transcripts) > 1:
+                audit_rows.append(
+                    {
+                        "gene_id": gid,
+                        "transcript_id": tx.transcript_id,
+                        "action": "pruned",
+                        "reason": "unsupported_internal_or_retained_intron",
+                        "trim_5p_bp": 0,
+                        "trim_3p_bp": 0,
+                    }
+                )
+                continue
+
+            # 3. Terminal exon pre-mRNA overhang trimming
+            trimmed_tx, t5, t3 = _trim_tx_against_bin_support(tx, tbins)
+            if t5 > 0 or t3 > 0:
+                audit_rows.append(
+                    {
+                        "gene_id": gid,
+                        "transcript_id": tx.transcript_id,
+                        "action": "trimmed",
+                        "reason": "terminal_premRNA_overhang",
+                        "trim_5p_bp": t5,
+                        "trim_3p_bp": t3,
+                    }
+                )
+            candidates.append(trimmed_tx)
+
+        # Ensure at least 1 anchor isoform survives on every expressed gene
+        if not candidates:
+            trimmed_anchor, t5, t3 = _trim_tx_against_bin_support(
+                best_anchor, bins_for_tx.get(best_anchor.transcript_id, [])
+            )
+            candidates = [trimmed_anchor]
+            audit_rows.append(
+                {
+                    "gene_id": gid,
+                    "transcript_id": best_anchor.transcript_id,
+                    "action": "rescued_anchor",
+                    "reason": "min_one_isoform_per_expressed_gene",
+                    "trim_5p_bp": t5,
+                    "trim_3p_bp": t3,
+                }
+            )
+
+        # 4. Deduplicate exact structural collisions and (optionally) collapse redundant strict sub-chains
+        candidates.sort(
+            key=lambda t: (len(t.introns), t.canonical_priority_key(), t.spliced_length),
+            reverse=True,
+        )
+        deduped: List[TranscriptModel] = []
+        seen_hashes: Set[int] = set()
+        for cand in candidates:
+            h = cand.struct_hash
+            if h in seen_hashes:
+                audit_rows.append(
+                    {
+                        "gene_id": gid,
+                        "transcript_id": cand.transcript_id,
+                        "action": "pruned",
+                        "reason": "duplicate_structure_after_trim",
+                        "trim_5p_bp": 0,
+                        "trim_3p_bp": 0,
+                    }
+                )
+                continue
+            is_protected = (
+                (protect_guides and cand.extra_attrs.get("cleaner_origin") == "guide")
+                or ("MANE_Select" in cand.tags)
+            )
+            if (
+                collapse_contained_subchains
+                and not is_protected
+                and any(_is_strict_subchain_fragment(cand, kept) for kept in deduped)
+            ):
+                audit_rows.append(
+                    {
+                        "gene_id": gid,
+                        "transcript_id": cand.transcript_id,
+                        "action": "pruned",
+                        "reason": "strict_subchain_fragment",
+                        "trim_5p_bp": 0,
+                        "trim_3p_bp": 0,
+                    }
+                )
+                continue
+            seen_hashes.add(h)
+            deduped.append(cand)
+
+        new_genes[gid] = GeneLocus(
+            gene_id=gid,
+            chrom=gloc.chrom,
+            strand=gloc.strand,
+            transcripts=deduped,
+            gene_name=gloc.gene_name,
+            gene_biotype=gloc.gene_biotype,
+        )
+
+    return (
+        TranscriptomeGTF(genes=new_genes, chrom_order=gtf.chrom_order),
+        pd.DataFrame(audit_rows),
+        eb_result,
+    )
