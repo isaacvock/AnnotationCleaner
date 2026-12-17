@@ -1,0 +1,27 @@
+tool: stringtie
+version: "1"
+
+binary: ""
+
+params:
+  short_read:
+    min_isoform_frac: 0.03
+    min_bundle_cov: 1.5
+    min_anchor_len: 10
+    min_junc_cov: 2
+    min_tx_len: 200
+  long_read:
+    min_isoform_frac: 0.02
+    min_bundle_cov: 1.5
+    splice_error_window: 25
+    min_tx_len: 200
+  mixed:
+    min_isoform_frac: 0.02
+    min_bundle_cov: 1.5
+    min_tx_len: 200
+
+extra:
+  short_read: ""
+  long_read: ""
+  mixed: ""
+  merge: ""

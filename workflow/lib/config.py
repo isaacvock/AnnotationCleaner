@@ -149,6 +149,11 @@ def resolve_config_from_mapping(
     if run_config_value:
         run_config_path = resolve_project_path(str(run_config_value), root)
         run_config = load_yaml(run_config_path)
+        cli_overrides = {
+            k: v for k, v in pointer_config.items() if k != "run_config"
+        }
+        if cli_overrides:
+            run_config = deep_merge(run_config, cli_overrides)
     elif pointer_config.get("schema_version") == 2 and pointer_config.get("route"):
         if direct_run_path is not None:
             run_config_path = resolve_project_path(direct_run_path, root)

@@ -1,0 +1,4 @@
+sample_id	condition	assay_role	bam	strandedness	pair_group	fastq_1	fastq_2	sj_tab	notes
+WT_1	WT	short_rna	.test/data/bams/WT_replicate_1.bam	reverse					
+WT_2	WT	short_rna	.test/data/bams/WT_replicate_2.bam	reverse					
+WT_ctl	WT_ctl	short_rna	.test/data/bams/WT_nos4U.bam	reverse					

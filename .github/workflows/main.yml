@@ -4,12 +4,11 @@ on:
   push:
     branches:
       - main
-      - dev
   pull_request:
 
 jobs:
   unit-tests:
-    name: Config, dry-run, and end-to-end workflow tests
+    name: Unit, synthetic, and chr21 workflow tests
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -76,11 +75,17 @@ jobs:
             workflow/annotcleaner/reporting.py \
             workflow/annotcleaner/cli.py
 
-      - name: Configuration helper smoke checks
+      - name: Configuration helper and chr21 dry-run checks
         run: |
           python config/bin/cleanflow.py list routes
           python config/bin/cleanflow.py list recipes --route prune_reference
           python config/bin/cleanflow.py list recipes --route augment_reference
+          python config/bin/cleanflow.py explain --configfile .test/configs/chr21_prune.yaml
+          python config/bin/cleanflow.py validate --configfile .test/configs/chr21_prune.yaml
+          python config/bin/cleanflow.py explain --configfile .test/configs/chr21_augment_3p.yaml
+          python config/bin/cleanflow.py validate --configfile .test/configs/chr21_augment_3p.yaml
+          snakemake --snakefile workflow/Snakefile --configfile .test/configs/chr21_prune.yaml --dry-run --cores 2
+          snakemake --snakefile workflow/Snakefile --configfile .test/configs/chr21_augment_3p.yaml --dry-run --cores 2
           smoke_dir="$(mktemp -d)"
           cp -a config workflow "$smoke_dir/"
           cd "$smoke_dir"
@@ -99,6 +104,10 @@ jobs:
             python config/bin/cleanflow.py explain
           done
 
-      - name: Unit and live Snakemake end-to-end tests
+      - name: Unit and synthetic workflow tests
         run: |
-          PYTHONPATH=workflow pytest -v
+          PYTHONPATH=workflow pytest -v --ignore=tests/test_chr21_workflow.py
+
+      - name: chr21 K562 end-to-end workflow tests (Route A & Route B + 3'-seq)
+        run: |
+          PYTHONPATH=workflow pytest -v tests/test_chr21_workflow.py

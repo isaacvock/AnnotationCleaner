@@ -1,0 +1,9 @@
+tool: samtools
+version: "1"
+
+params:
+  sort_mem_per_thread: "1G"
+
+extra:
+  sort: ""
+  collate: ""

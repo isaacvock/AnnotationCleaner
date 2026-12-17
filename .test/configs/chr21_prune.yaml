@@ -1,0 +1,2 @@
+# CI pointer config for Route A (prune_reference) on chr21 K562 RNA-seq fixtures.
+run_config: .test/configs/runs/chr21_prune.yaml

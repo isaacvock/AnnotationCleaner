@@ -109,7 +109,7 @@ from samples import (
 from validation import validate_resolved_config
 
 _SNK_CONFIGFILES = list(getattr(workflow, "configfiles", []) or [])
-_ACTIVE_POINTER = str(_SNK_CONFIGFILES[0]) if _SNK_CONFIGFILES else "config/config.yaml"
+_ACTIVE_POINTER = str(_SNK_CONFIGFILES[-1]) if _SNK_CONFIGFILES else "config/config.yaml"
 
 RESOLVED_CONFIG = resolve_config_from_mapping(
     config, configfile_label=_ACTIVE_POINTER
