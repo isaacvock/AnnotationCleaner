@@ -28,7 +28,9 @@ ALLOWED_MERGER_ENGINES = {"native", "stringtie"}
 ALLOWED_SHORT_ALIGNERS = {"star"}
 ALLOWED_LONG_ALIGNERS = {"minimap2"}
 ALLOWED_LR_PRESETS = {"auto", "splice", "splice:hq", "ont_drna"}
+ALLOWED_LR_CHEMISTRIES = {"auto", "ont_drna", "isoseq", "ont_cdna"}
 ALLOWED_ADAPTER_MODES = {"auto", "explicit", "none"}
+ALLOWED_CDS_ENGINES = {"native", "orfanage", "td2", "orfanage_then_td2"}
 
 
 def _mod(config: dict[str, Any], name: str) -> dict[str, Any]:
@@ -57,6 +59,13 @@ def required_tools(config: dict[str, Any], samples: list[dict[str, str]]) -> lis
             tools.add("salmon")
         elif eng == "kallisto":
             tools.add("kallisto")
+    cds_mod = _mod(config, "cds_calling")
+    if bool(cds_mod.get("enabled", True)):
+        cds_eng = str(cds_mod.get("engine", "native") or "native").strip().lower()
+        if cds_eng in {"orfanage", "orfanage_then_td2"}:
+            tools.add("orfanage")
+        if cds_eng in {"td2", "orfanage_then_td2"}:
+            tools.add("td2")
     return sorted(tools)
 
 
@@ -246,6 +255,23 @@ def validate_resolved_config(
                 errors.append(
                     f"alignment.adapters.mode must be one of {sorted(ALLOWED_ADAPTER_MODES)}, got '{amode}'"
                 )
+
+    # End-calling & CDS-calling module checks
+    end_cfg = _mod(config, "end_calling")
+    if end_cfg:
+        lr_chem = str(end_cfg.get("long_read_chemistry", "auto") or "auto").strip().lower()
+        if lr_chem not in ALLOWED_LR_CHEMISTRIES:
+            errors.append(
+                f"end_calling.long_read_chemistry must be one of {sorted(ALLOWED_LR_CHEMISTRIES)}, got '{lr_chem}'"
+            )
+
+    cds_cfg = _mod(config, "cds_calling")
+    if cds_cfg and bool(cds_cfg.get("enabled", True)):
+        c_eng = str(cds_cfg.get("engine", "native") or "native").strip().lower()
+        if c_eng not in ALLOWED_CDS_ENGINES:
+            errors.append(
+                f"cds_calling.engine must be one of {sorted(ALLOWED_CDS_ENGINES)}, got '{c_eng}'"
+            )
 
     # Reference checks
     ref = config.get("reference") or {}

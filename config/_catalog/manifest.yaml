@@ -10,6 +10,8 @@ routes:
       - samtools
       - salmon
       - kallisto
+      - orfanage
+      - td2
     recipes:
       comprehensive_sr:
         description: "Prune comprehensive reference with short-read RNA-seq cohort + 3-stage fastJCC closed-loop UTR/isoform refinement."
@@ -30,6 +32,8 @@ routes:
       - stringtie
       - salmon
       - kallisto
+      - orfanage
+      - td2
     recipes:
       clean_sr:
         description: "Augment clean reference with short-read StringTie3, barrier-protected intron-chain merge, and 3-stage fastJCC cleanup."

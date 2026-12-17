@@ -30,6 +30,8 @@ WORKFLOW_ASSETS = [
     "envs/salmon.yaml",
     "envs/kallisto.yaml",
     "envs/samtools.yaml",
+    "envs/orfanage.yaml",
+    "envs/td2.yaml",
     "rules/common/align_fastq.smk",
     "rules/common/bam_prep.smk",
     "rules/common/end_peaks.smk",
@@ -53,6 +55,7 @@ WORKFLOW_ASSETS = [
     "annotcleaner/end_attribution.py",
     "annotcleaner/prune_engine.py",
     "annotcleaner/jcc_surgery.py",
+    "annotcleaner/structural_qc.py",
     "annotcleaner/reporting.py",
     "annotcleaner/cli.py",
 ]
@@ -94,19 +97,26 @@ resolve_config_from_mapping = annotcleaner_config.resolve_config_from_mapping
 from params import (
     alignment_splice_guide_enabled,
     alignment_trim_enabled,
+    cds_calling_engine,
     configured_star_sa_nbases,
     effective_minimap2_preset,
     minimap2_preset_slug,
+    orfanage_binary,
     render_fastp_args,
     render_minimap2_align_args,
     render_minimap2_index_args,
+    render_orfanage_args,
     render_salmon_quant_flags,
     render_star_align_args,
     render_star_index_args,
     render_stringtie_assembly_args,
+    render_td2_longorfs_args,
+    render_td2_predict_args,
     resource_value,
     salmon_libtype_arg,
     stringtie_binary,
+    td2_longorfs_binary,
+    td2_predict_binary,
     tool_extra,
     tool_profile,
 )
@@ -199,6 +209,7 @@ STAGE_GTF_MAP = {
 QUANT_ENGINE = str(
     module_config(config, "quantification").get("engine", "salmon_bam")
 ).lower()
+CDS_ENGINE = cds_calling_engine(config)
 
 END_USE_LR = bool(module_config(config, "end_calling").get("use_long_read_ends", True))
 END_DIGEST_SAMPLE_IDS = sorted(
@@ -294,6 +305,8 @@ PIPELINE_TARGETS = [
     STAGE1_GTF,
     STAGE2_GTF,
     f"{RESULTS_DIR}/audit/stage2_surgery_audit.tsv",
+    f"{RESULTS_DIR}/audit/cds_calling_audit.tsv",
+    f"{RESULTS_DIR}/audit/structural_classification.tsv",
     f"{RESULTS_DIR}/jcc/jcc_trajectory_summary.tsv",
     f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
     f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png",

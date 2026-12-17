@@ -281,3 +281,91 @@ def render_minimap2_align_args(config: dict[str, Any], sample_row: dict[str, str
     if extra:
         args.append(extra)
     return " ".join(args)
+
+
+def cds_calling_module_config(config: dict[str, Any]) -> dict[str, Any]:
+    cds_cfg = (config.get("modules") or {}).get("cds_calling")
+    return cds_cfg if isinstance(cds_cfg, dict) else {}
+
+
+def cds_calling_enabled(config: dict[str, Any]) -> bool:
+    cds_cfg = cds_calling_module_config(config)
+    return bool(cds_cfg.get("enabled", True))
+
+
+def cds_calling_engine(config: dict[str, Any]) -> str:
+    if not cds_calling_enabled(config):
+        return "native"
+    return str(cds_calling_module_config(config).get("engine", "native") or "native").strip().lower()
+
+
+def orfanage_binary(config: dict[str, Any]) -> str:
+    custom = str(tool_profile(config, "orfanage").get("binary") or "").strip()
+    return custom if custom else "orfanage"
+
+
+def render_orfanage_args(config: dict[str, Any]) -> str:
+    """Render `--option` flags for `orfanage` (all double-dash flags before positional templates)."""
+    cds_cfg = cds_calling_module_config(config)
+    prof = tool_profile(config, "orfanage")
+    params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
+
+    minlen = int(params.get("minlen", cds_cfg.get("min_orf_nt", 90)) or 90)
+    mode = str(params.get("mode", "BEST") or "BEST").strip()
+    non_aug = bool(params.get("non_aug", cds_cfg.get("allow_non_aug", False)))
+    use_id = bool(params.get("use_id", False))
+
+    args: list[str] = ["--keep_all_cds", "--minlen", str(max(3, minlen))]
+    if mode:
+        args.extend(["--mode", mode])
+    if non_aug:
+        args.append("--non_aug")
+    if use_id:
+        args.append("--use_id")
+    extra = tool_extra(config, "orfanage")
+    if extra:
+        args.append(extra)
+    return " ".join(args)
+
+
+def td2_longorfs_binary(config: dict[str, Any]) -> str:
+    custom = str(tool_profile(config, "td2").get("longorfs_binary") or "").strip()
+    return custom if custom else "TD2.LongOrfs"
+
+
+def td2_predict_binary(config: dict[str, Any]) -> str:
+    custom = str(tool_profile(config, "td2").get("predict_binary") or "").strip()
+    return custom if custom else "TD2.Predict"
+
+
+def render_td2_longorfs_args(config: dict[str, Any]) -> str:
+    cds_cfg = cds_calling_module_config(config)
+    prof = tool_profile(config, "td2")
+    params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
+
+    def_min_aa = max(30, int(cds_cfg.get("min_ab_initio_orf_nt", 150)) // 3)
+    def_abs_aa = max(30, int(cds_cfg.get("min_orf_nt", 90)) // 3)
+    min_aa = int(params.get("min_aa_len", def_min_aa) or def_min_aa)
+    abs_aa = int(params.get("abs_min_aa_len", def_abs_aa) or def_abs_aa)
+
+    args: list[str] = ["-S", "-m", str(max(10, min_aa)), "-M", str(max(10, min(min_aa, abs_aa)))]
+    extra = tool_extra(config, "td2", section="longorfs")
+    if extra:
+        args.append(extra)
+    return " ".join(args)
+
+
+def render_td2_predict_args(config: dict[str, Any]) -> str:
+    cds_cfg = cds_calling_module_config(config)
+    prof = tool_profile(config, "td2")
+    params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
+
+    cutoff = float(params.get("psauron_cutoff", 0.50))
+    allow_partial = bool(cds_cfg.get("allow_partial_orfs", not bool(params.get("complete_orfs_only", True))))
+    args: list[str] = ["-P", str(cutoff)]
+    if not allow_partial:
+        args.append("--complete-orfs-only")
+    extra = tool_extra(config, "td2", section="predict")
+    if extra:
+        args.append(extra)
+    return " ".join(args)

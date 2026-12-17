@@ -32,7 +32,10 @@ modules:
 
   end_calling:
     enabled: true
+    # Set use_long_read_ends: false to never treat long_rna samples as a 3'-end assay
     use_long_read_ends: true
+    long_read_chemistry: auto
+    use_long_read_5p_ends: false
     five_prime:
       coverage_cutoff: 3
       cluster_distance_bp: 50
@@ -44,6 +47,7 @@ modules:
       coverage_cutoff: 3
       cluster_distance_bp: 100
       min_cluster_reads: 10
+      min_lr_cluster_reads: 3
       min_fraction_usage: 0.05
       gene_extension_bp: 5000
       false_polya_len: 7
@@ -52,6 +56,8 @@ modules:
       min_covariation_r2: 0.60
       min_secondary_tandem_usage: 0.10
       max_tandem_isoforms_per_end: 2
+      short_read_utr_guard: true
+      short_read_utr_guard_ratio: 0.35
 
   assembly:
     enabled: true
@@ -71,6 +77,10 @@ modules:
       guide_policy: both
       allow_fusions: false
       allow_cds_bridges: false
+      filter_splice_artifacts: true
+      min_novel_intron_bp: 25
+      min_short_read_sj_rescue: 3
+      rescue_catalog_loci: true
 
   pruning:
     enabled: true
@@ -116,7 +126,20 @@ modules:
     novel_sj_rescue_frac: 0.15
     require_monotonic_jcc: true
 
+  cds_calling:
+    enabled: true
+    engine: native
+    min_orf_nt: 90
+    min_ilpi: 0.20
+    ab_initio_novel: true
+    min_ab_initio_orf_nt: 150
+    min_coding_prob: 0.70
+    allow_non_aug: false
+    allow_partial_orfs: false
+
 resources:
+  orfanage: {threads: 8, mem_mb: 12000, runtime_min: 60}
+  td2: {threads: 8, mem_mb: 16000, runtime_min: 120}
   fastp: {threads: 8, mem_mb: 8000, runtime_min: 120}
   star_index: {threads: 16, mem_mb: 48000, runtime_min: 240}
   star: {threads: 16, mem_mb: 48000, runtime_min: 240}
