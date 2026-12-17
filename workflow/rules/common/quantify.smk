@@ -1,3 +1,5 @@
+from samples import as_space, kallisto_paired_reads_arg
+
 if QUANT_ENGINE == "salmon_bam":
     rule salmon_genome_bam_quant:
         input:
@@ -68,7 +70,8 @@ elif QUANT_ENGINE == "salmon_fastq":
     rule salmon_fastq_quant:
         input:
             idx_dir=f"{RESULTS_DIR}/cache/salmon_idx/{{stage}}/index",
-            fq1=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_fastq_1"]
+            fq1=lambda wc: sample_quant_fq1_list(wc.sample),
+            fq2=lambda wc: sample_quant_fq2_list(wc.sample)
         output:
             quant=f"{RESULTS_DIR}/quant/{{stage}}/{{sample}}/quant.sf"
         wildcard_constraints:
@@ -85,19 +88,21 @@ elif QUANT_ENGINE == "salmon_fastq":
             workflow_file("envs/salmon.yaml")
         params:
             outdir=lambda wc: f"{RESULTS_DIR}/quant/{wc.stage}/{wc.sample}",
-            fq2=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_fastq_2"],
             libtype=lambda wc: salmon_libtype_arg(config, SAMPLE_BY_ID[wc.sample]),
-            flags=lambda wc: render_salmon_quant_flags(config, is_genome_bam=False)
+            flags=lambda wc: render_salmon_quant_flags(config, is_genome_bam=False),
+            fq1_args=lambda wc, input: as_space(input.fq1),
+            fq2_args=lambda wc, input: as_space(input.fq2),
+            is_paired=lambda wc, input: ("1" if len(input.fq2) > 0 else "0")
         shell:
             """
             set -euo pipefail
             mkdir -p {params.outdir:q} $(dirname {log:q})
-            if [ -n "{params.fq2}" ]; then
+            if [ "{params.is_paired}" = "1" ]; then
                 salmon quant -p {threads} -i {input.idx_dir:q} -l {params.libtype:q} \
-                    -1 {input.fq1:q} -2 "{params.fq2}" {params.flags} -o {params.outdir:q} > {log:q} 2>&1
+                    -1 {params.fq1_args} -2 {params.fq2_args} {params.flags} -o {params.outdir:q} > {log:q} 2>&1
             else
                 salmon quant -p {threads} -i {input.idx_dir:q} -l {params.libtype:q} \
-                    -r {input.fq1:q} {params.flags} -o {params.outdir:q} > {log:q} 2>&1
+                    -r {params.fq1_args} {params.flags} -o {params.outdir:q} > {log:q} 2>&1
             fi
             """
 
@@ -133,7 +138,8 @@ elif QUANT_ENGINE == "kallisto":
     rule kallisto_fastq_quant:
         input:
             idx=f"{RESULTS_DIR}/cache/kallisto_idx/{{stage}}/transcripts.kidx",
-            fq1=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_fastq_1"]
+            fq1=lambda wc: sample_quant_fq1_list(wc.sample),
+            fq2=lambda wc: sample_quant_fq2_list(wc.sample)
         output:
             quant=f"{RESULTS_DIR}/quant/{{stage}}/{{sample}}/abundance.tsv"
         wildcard_constraints:
@@ -150,7 +156,6 @@ elif QUANT_ENGINE == "kallisto":
             workflow_file("envs/kallisto.yaml")
         params:
             outdir=lambda wc: f"{RESULTS_DIR}/quant/{wc.stage}/{wc.sample}",
-            fq2=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_fastq_2"],
             flen=lambda wc: int((tool_profile(config, "kallisto").get("params") or {}).get("single_fragment_length", 200)),
             fsd=lambda wc: int((tool_profile(config, "kallisto").get("params") or {}).get("single_fragment_sd", 30)),
             strand_flag=lambda wc: (
@@ -158,16 +163,19 @@ elif QUANT_ENGINE == "kallisto":
                 if SAMPLE_BY_ID[wc.sample]["strandedness"] == "reverse"
                 else ("--fr-stranded" if SAMPLE_BY_ID[wc.sample]["strandedness"] == "forward" else "")
             ),
-            extra=lambda wc: tool_extra(config, "kallisto", section="quant")
+            extra=lambda wc: tool_extra(config, "kallisto", section="quant"),
+            paired_args=lambda wc, input: kallisto_paired_reads_arg(input.fq1, input.fq2),
+            single_args=lambda wc, input: as_space(input.fq1),
+            is_paired=lambda wc, input: ("1" if len(input.fq2) > 0 else "0")
         shell:
             """
             set -euo pipefail
             mkdir -p {params.outdir:q} $(dirname {log:q})
-            if [ -n "{params.fq2}" ]; then
+            if [ "{params.is_paired}" = "1" ]; then
                 kallisto quant -t {threads} -i {input.idx:q} -o {params.outdir:q} \
-                    {params.strand_flag} {params.extra} {input.fq1:q} "{params.fq2}" > {log:q} 2>&1
+                    {params.strand_flag} {params.extra} {params.paired_args} > {log:q} 2>&1
             else
                 kallisto quant -t {threads} -i {input.idx:q} -o {params.outdir:q} \
-                    --single -l {params.flen} -s {params.fsd} {params.strand_flag} {params.extra} {input.fq1:q} > {log:q} 2>&1
+                    --single -l {params.flen} -s {params.fsd} {params.strand_flag} {params.extra} {params.single_args} > {log:q} 2>&1
             fi
             """

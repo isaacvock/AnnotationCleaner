@@ -1,12 +1,15 @@
-# samtools settings for BAM sorting, indexing, and one-time read-name collation
-# (used by Salmon >= 2.8 genome-BAM projection).
+# samtools execution details for BAM sorting, indexing, and one-time read-name
+# collation (used by Salmon >= 2.8 genome-BAM projection).
 # Docs: https://www.htslib.org/doc/samtools.html
 tool: samtools
-version: "1"
+version: "1.20"
 
 params:
-  sort_mem_per_thread: "2G"
+  sort:
+    # Memory available to each sort thread (-m), not total job memory.
+    memory_per_thread: 2G
 
+# Command-specific verbatim options.
 extra:
   sort: ""
   collate: ""

@@ -25,7 +25,8 @@ rule normalize_reference_gtf:
 
 rule prepare_coord_bam:
     input:
-        bam=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_bam"]
+        bam=lambda wc: sample_source_bam(wc.sample),
+        bai=lambda wc: sample_source_bai_inputs(wc.sample)
     output:
         bam=f"{RESULTS_DIR}/cache/coord_bam/{{sample}}.bam",
         bai=f"{RESULTS_DIR}/cache/coord_bam/{{sample}}.bam.bai"
@@ -41,11 +42,7 @@ rule prepare_coord_bam:
     conda:
         workflow_file("envs/samtools.yaml")
     params:
-        sort_mem=lambda wc: str(
-            (tool_profile(config, "samtools").get("params") or {}).get(
-                "sort_mem_per_thread", "2G"
-            )
-        ),
+        sort_mem=lambda wc: samtools_sort_mem(config),
         extra=lambda wc: tool_extra(config, "samtools", section="sort")
     shell:
         """
@@ -70,7 +67,7 @@ rule prepare_coord_bam:
 if QUANT_ENGINE == "salmon_bam":
     rule collate_bam_for_salmon:
         input:
-            bam=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_bam"]
+            bam=lambda wc: sample_source_bam(wc.sample)
         output:
             bam=temp(f"{RESULTS_DIR}/cache/collated_bam/{{sample}}.collated.bam")
         wildcard_constraints:

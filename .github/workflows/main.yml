@@ -36,9 +36,15 @@ jobs:
             pyfaidx>=0.8
             matplotlib-base>=3.8
             samtools>=1.18
+            fastp>=0.23
+            cutadapt>=4.4
+            pigz
+            star>=2.7.10b
+            minimap2>=2.26
             stringtie>=3.0.3
             salmon>=2.8.0
             kallisto>=0.50
+            orfanage>=1.2.0
             gffread
             git
             pip
@@ -72,6 +78,7 @@ jobs:
             workflow/annotcleaner/end_attribution.py \
             workflow/annotcleaner/prune_engine.py \
             workflow/annotcleaner/jcc_surgery.py \
+            workflow/annotcleaner/structural_qc.py \
             workflow/annotcleaner/reporting.py \
             workflow/annotcleaner/cli.py
 
@@ -101,7 +108,10 @@ jobs:
               --recipe "$recipe" \
               --genome hg38 \
               --run-name "$rname"
+            python config/bin/cleanflow.py add-tool sra_tools --skip-existing
             python config/bin/cleanflow.py explain
+            python config/bin/cleanflow.py explain trimming
+            python config/bin/cleanflow.py explain tool sra_tools
           done
 
       - name: Unit and synthetic workflow tests

@@ -142,7 +142,10 @@ if MERGER_ENGINE == "stringtie":
         input:
             merged_raw=f"{RESULTS_DIR}/assemblies/_stringtie_raw_merged.gtf",
             guide=STAGE0_GTF,
-            digests=[f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz" for sid in SHORT_RNA_IDS],
+            digests=[
+                f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz"
+                for sid in sorted(set(SHORT_RNA_IDS) | set(LONG_RNA_IDS))
+            ],
             peaks=([PEAKS_CATALOG_JSON] if END_CALLING_ACTIVE else [])
         output:
             gtf=STAGE1_GTF,
@@ -184,7 +187,10 @@ else:
                 for u in PRIMARY_STRINGTIE_UNITS
             ],
             guide=STAGE0_GTF,
-            digests=[f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz" for sid in SHORT_RNA_IDS],
+            digests=[
+                f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz"
+                for sid in sorted(set(SHORT_RNA_IDS) | set(LONG_RNA_IDS))
+            ],
             peaks=([PEAKS_CATALOG_JSON] if END_CALLING_ACTIVE else [])
         output:
             gtf=STAGE1_GTF,

@@ -3,13 +3,16 @@ required_columns:
   - sample_id
   - condition
   - assay_role
-  - bam
   - strandedness
+# At least one of `bam` or `fastq_1` is required per row; rows may freely mix BAMs and FASTQs.
 optional_columns:
+  - bam
   - pair_group
   - fastq_1
   - fastq_2
   - sj_tab
+  - long_read_preset
+  - notes
 allowed_assay_roles:
   - short_rna
   - long_rna

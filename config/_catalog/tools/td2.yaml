@@ -1,0 +1,11 @@
+tool: td2
+longorfs_binary: ""
+predict_binary: ""
+params:
+  min_aa_len: 90
+  abs_min_aa_len: 50
+  psauron_cutoff: 0.50
+  complete_orfs_only: true
+extra:
+  longorfs: ""
+  predict: ""

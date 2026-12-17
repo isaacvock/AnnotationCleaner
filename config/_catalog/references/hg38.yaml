@@ -1,10 +1,11 @@
 # Shared hg38 reference configuration for AnnotationCleaner.
-# Required paths intentionally start blank: set the local FASTA and GTF files.
+# Required paths intentionally start blank: set only the files available locally.
 reference:
   name: hg38
 
-  # REQUIRED: Genome reference FASTA (needed for Salmon genome-BAM bias correction,
-  # fastJCC sequence/bias modeling, and 5'/3'-end motif/internal-priming checks).
+  # REQUIRED: Genome reference FASTA (used for index construction when needed,
+  # Salmon genome-BAM bias correction, fastJCC bias modeling, CDS calling, and
+  # 5'/3'-end motif/internal-priming checks).
   fasta:
 
   # REQUIRED: Starting reference GTF.
@@ -17,3 +18,9 @@ reference:
   # chain matches a transcript in catalog_gtf inherits its official transcript_id, gene_id,
   # gene_name, biotype, and verified CDS while still allowing 5'/3' UTR refinement.
   catalog_gtf:
+
+  # Leave an index blank to build it under the run's results directory when needed,
+  # or provide a destination path where AnnotationCleaner should reuse or create it.
+  indexes:
+    star:
+    minimap2:

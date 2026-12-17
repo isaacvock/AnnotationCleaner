@@ -17,9 +17,25 @@ results_dir: results/{{RUN_NAME}}
 seed: 42
 
 modules:
+  trimming:
+    enabled: true
+    tool: fastp
+    adapters:
+      mode: auto
+      read1:
+      read2:
+
+  alignment:
+    short_aligner: star
+    long_aligner: minimap2
+    long_read_preset: auto
+    use_splice_guide: true
+
   end_calling:
     enabled: true
     use_long_read_ends: true
+    long_read_chemistry: auto
+    use_long_read_5p_ends: false
     five_prime:
       coverage_cutoff: 5
       cluster_distance_bp: 50
@@ -31,6 +47,7 @@ modules:
       coverage_cutoff: 5
       cluster_distance_bp: 100
       min_cluster_reads: 25
+      min_lr_cluster_reads: 3
       min_fraction_usage: 0.05
       gene_extension_bp: 5000
       false_polya_len: 7
@@ -39,6 +56,8 @@ modules:
       min_covariation_r2: 0.60
       min_secondary_tandem_usage: 0.10
       max_tandem_isoforms_per_end: 2
+      short_read_utr_guard: true
+      short_read_utr_guard_ratio: 0.35
 
   assembly:
     enabled: false
@@ -87,7 +106,27 @@ modules:
     novel_sj_rescue_frac: 0.15
     require_monotonic_jcc: true
 
+  cds_calling:
+    enabled: true
+    engine: native
+    min_orf_nt: 90
+    min_ilpi: 0.20
+    ab_initio_novel: true
+    min_ab_initio_orf_nt: 150
+    min_coding_prob: 0.70
+    allow_non_aug: false
+    allow_partial_orfs: false
+
 resources:
+  sra_tools: {threads: 8, mem_mb: 8000, runtime_min: 240}
+  orfanage: {threads: 8, mem_mb: 12000, runtime_min: 60}
+  td2: {threads: 8, mem_mb: 16000, runtime_min: 120}
+  fastp: {threads: 8, mem_mb: 8000, runtime_min: 120}
+  cutadapt: {threads: 8, mem_mb: 8000, runtime_min: 120}
+  star_index: {threads: 16, mem_mb: 48000, runtime_min: 240}
+  star: {threads: 16, mem_mb: 48000, runtime_min: 240}
+  minimap2_index: {threads: 8, mem_mb: 24000, runtime_min: 120}
+  minimap2: {threads: 12, mem_mb: 24000, runtime_min: 240}
   samtools_sort: {threads: 8, mem_mb: 16000, runtime_min: 180}
   samtools_collate: {threads: 8, mem_mb: 16000, runtime_min: 180}
   bam_digest: {threads: 8, mem_mb: 16000, runtime_min: 180}
