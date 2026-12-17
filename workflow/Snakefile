@@ -5,6 +5,8 @@ import sys
 if Path("config/config.yaml").exists():
     configfile: "config/config.yaml"
 
+container: "docker://docker.io/isaacvock/snakeverse-base:0.1.0"
+
 if hasattr(workflow, "source_path"):
     WORKFLOW_DIR = Path(workflow.source_path("Snakefile")).resolve().parent
     _raw_workflow_file = lambda path: str(Path(workflow.source_path(path)).resolve())
