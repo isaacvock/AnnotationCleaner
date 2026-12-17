@@ -20,9 +20,9 @@ Major additions and improvements in v2 include:
 
 ## Inputs
 
-1. **FASTQ and/or aligned BAM files** from one or more samples/conditions (you can provide all BAMs, all FASTQs, or freely mix pre-aligned BAMs and raw FASTQs in the same sample sheet):
+1. **Aligned BAM files, local FASTQ files, and/or NCBI SRA accessions** from one or more samples/conditions (you can freely mix BAMs, local FASTQs, and SRA accessions in the same sample sheet, and group multi-lane or multi-run inputs for one biological sample using `unit_id`):
    - Short-read RNA-seq (`short_rna`), plus optional long-read RNA-seq (`long_rna`), 5'-end sequencing (`end_5p`), and/or 3'-end sequencing (`end_3p`).
-   - Any sample provided as FASTQ is aligned automatically (`fastp` + `STAR` for short/5'/3' reads; `minimap2` with splice-junction guidance for long reads), while samples with an existing `bam` path are taken as-is.
+   - Any sample provided via `sra_id` is downloaded automatically with `fasterq-dump`, short/5'/3' reads are trimmed (`fastp` or `cutadapt`) and aligned with `STAR`, long reads are aligned with `minimap2` using splice-junction guidance, and samples with an existing `bam` path are taken as-is.
 2. **Genome FASTA file** (`.fa` / `.fasta`).
 3. **Starting reference annotation** (`.gtf`), plus an optional comprehensive **`catalog_gtf`** when running `augment_reference`.
 
@@ -61,7 +61,7 @@ python config/bin/cleanflow.py init-run \
 
 ###
 # 4. EDIT YOUR SAMPLE SHEET & REFERENCE PATHS
-#    - Fill in sample BAM and/or FASTQ paths & conditions in: config/samples/my_cohort.tsv
+#    - Fill in sample BAM, FASTQ, or SRA inputs & conditions in: config/samples/my_cohort.tsv
 #    - Fill in genome FASTA & GTF paths in:                   config/references/hg38.yaml
 #    - (Optional) Review run options in:                      config/runs/my_cohort.yaml
 ###
@@ -134,25 +134,28 @@ Because `config/references/` and `config/tools/` are shared across runs while `c
 
 ```bash
 python config/bin/cleanflow.py activate-run <run_name>
+python config/bin/cleanflow.py add-tool <tool_name>
 ```
 
 ### 3. Editing Your Sample Sheet and Reference File
 
 #### `config/samples/<run_name>.tsv`
 
-Replace the template rows in `config/samples/<run_name>.tsv` with your dataset's BAM and/or FASTQ files (each row can supply either a pre-aligned `bam` or raw `fastq_1`/`fastq_2`, and both can be mixed in one run). Paths can be absolute or relative to your working directory:
+Replace the template rows in `config/samples/<run_name>.tsv` with your dataset's BAM paths, local FASTQ paths, and/or SRA run accessions (all three can be mixed in one run, and multi-lane FASTQs or multiple SRA runs belonging to the same biological `sample_id` are merged automatically at alignment/quantification when given distinct `unit_id` values). Paths can be absolute or relative to your working directory:
 
 | Column | Required | Description |
 | :--- | :---: | :--- |
-| `sample_id` | Yes | Unique sample name. |
+| `sample_id` | Yes | Biological sample identifier. |
+| `unit_id` | No | Lane or sequencing run unit label (e.g., `L001`, `run1`, `run2`). Optional when there is one row per `sample_id`; use distinct `unit_id` values across multiple rows to combine multiple FASTQ lanes or SRA runs into a single `sample_id`. |
 | `condition` | Yes | Biological group label (e.g., `WT`, `KO`, `day0`, `day14`). Used so condition-specific isoforms are preserved even if absent in other groups. |
 | `assay_role` | Yes | `short_rna`, `long_rna`, `end_5p`, or `end_3p`. |
-| `bam` | Either `bam` or `fastq_1` | Path to a pre-aligned genomic BAM file (taken as-is; sorted/indexed automatically if needed). Leave blank to align from `fastq_1` / `fastq_2`. |
+| `bam` | One of `bam`, `fastq_1`, or `sra_id` | Path to a pre-aligned genomic BAM file (taken as-is; sorted/indexed automatically if needed). Leave blank to align from `fastq_1` or `sra_id`. |
+| `fastq_1`, `fastq_2` | One of `bam`, `fastq_1`, or `sra_id` | Local FASTQ file(s) (`fastq_2` for paired-end short reads; leave `fastq_2` blank for single-end or `long_rna`). Aligned automatically with `STAR` (`short_rna`/`end_5p`/`end_3p`) or `minimap2` (`long_rna`) whenever `bam` is blank. |
+| `sra_id`, `sra_layout` | One of `bam`, `fastq_1`, or `sra_id` | NCBI SRA run accession (e.g., `SRR000001`) and layout (`single` or `paired`; defaults to `single` if blank). Downloaded automatically via `fasterq-dump` when both `bam` and `fastq_1` are blank. |
 | `strandedness` | Yes | `reverse` (dUTP/TruSeq; R2 is sense), `forward` (R1 is sense; typical for QuantSeq FWD / CAGE / direct RNA), `unstranded`, or `auto`. |
-| `pair_group` | No | Give a `short_rna` row and a `long_rna` row the same label (e.g., `rep1`) to assemble them jointly with `stringtie --mix`. |
-| `fastq_1`, `fastq_2` | Either `bam` or `fastq_1` | Raw FASTQ file(s) (`fastq_2` for paired-end short reads; leave `fastq_2` blank for single-end or `long_rna`). Automatically aligned with `STAR` (`short_rna`/`end_5p`/`end_3p`) or `minimap2` (`long_rna`) whenever `bam` is blank. |
+| `pair_group` | No | Give a `short_rna` sample and a `long_rna` sample the same label (e.g., `rep1`) to assemble them jointly with `stringtie --mix`. |
 | `sj_tab` | No | Optional STAR `SJ.out.tab` file; if left blank, splice junctions are counted directly from the BAM. |
-| `long_read_preset` | No | Optional per-sample `minimap2` preset override for `long_rna` FASTQs (`splice`, `splice:hq` for PacBio HiFi/Kinnex, or `ont_drna`). |
+| `long_read_preset` | No | Optional per-sample `minimap2` preset override for `long_rna` FASTQ/SRA inputs (`splice`, `splice:hq` for PacBio HiFi/Kinnex, or `ont_drna`). |
 | `notes` | No | Optional free-text notes. |
 
 #### `config/references/<genome>.yaml`
@@ -162,14 +165,14 @@ Fill in your genome files:
 - **`fasta`** *(required)*: Genome sequence FASTA used for alignment, Salmon bias modeling, `fastJCC`, coding-sequence verification, and 5'/3'-end internal-priming checks.
 - **`gtf`** *(required)*: Your starting GTF (a comprehensive reference like full GENCODE for `prune_reference`, or a clean minimal reference like MANE Select for `augment_reference`).
 - **`catalog_gtf`** *(optional, recommended for `augment_reference`)*: Path to a comprehensive reference GTF (e.g., full GENCODE). Whenever StringTie assembles a novel multi-exon transcript whose splice-junction chain matches an isoform in `catalog_gtf`, AnnotationCleaner promotes it from a generic `MSTRG` ID to its official `ENST` ID, `ENSG` gene, gene symbol, and verified coding sequence while keeping data-supported 5'/3' UTR ends.
-- **`star_index` / `minimap2_index`** *(optional)*: Existing pre-built STAR genome directory or `minimap2` `.mmi` index. Leave blank to let AnnotationCleaner build them automatically when FASTQ samples need alignment.
+- **`indexes.star` / `indexes.minimap2`** *(optional)*: Existing pre-built STAR genome directory or `minimap2` `.mmi` index (or destination path where AnnotationCleaner should build and save the index). Leave blank to build automatically under `results/<run_name>/reference/` when FASTQ or SRA samples need alignment.
 
 ### 4. Key Options in `config/runs/<run_name>.yaml`
 
 Most defaults in `config/runs/<run_name>.yaml` work well out of the box. The options most commonly adjusted are:
 
-- **FASTQ trimming and alignment (`modules.alignment`)**:
-  - When any sample row omits `bam` and supplies `fastq_1` (plus optional `fastq_2`), short-read / 5'-end / 3'-end FASTQs are trimmed with `fastp` (`trim_short_reads: true`) and aligned with `STAR`, while `long_rna` FASTQs are aligned with `minimap2` (`long_read_preset`: `splice`, `splice:hq`, or `ont_drna`) using annotated splice-junction guidance.
+- **FASTQ/SRA trimming and alignment (`modules.trimming` & `modules.alignment`)**:
+  - When any sample row omits `bam` and supplies `fastq_1` or `sra_id`, short-read / 5'-end / 3'-end reads are trimmed via `modules.trimming` (`tool`: `fastp` or `cutadapt`; `adapters.mode`: `auto`, `sequences`, or `none`) and aligned with `STAR`, while `long_rna` reads are aligned with `minimap2` (`long_read_preset`: `splice`, `splice:hq`, or `ont_drna`) using annotated splice-junction guidance.
 - **How unexpressed genes are handled (`modules.pruning.unexpressed_genes`)**:
   - `keep_canonical` *(default in `prune_reference`)*: For genes with zero expression in your cohort, keeps a single canonical isoform (prioritizing `MANE_Select` / `Ensembl_canonical` / longest `CDS`) and removes secondary isoforms. This keeps gene-level count tables complete without carrying dozens of unexpressed isoforms per silent gene.
   - `keep_all`: Leaves completely unexpressed genes untouched and only prunes unsupported isoforms within expressed genes.
