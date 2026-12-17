@@ -216,7 +216,13 @@ def command_activate_run(args: argparse.Namespace) -> int:
 def command_explain(args: argparse.Namespace) -> int:
     _ensure_lib_on_path()
     from config import module_enabled, resolve_config
-    from samples import load_samples, plan_stringtie_units
+    from samples import (
+        load_samples,
+        long_align_samples,
+        plan_stringtie_units,
+        prealigned_bam_samples,
+        short_align_samples,
+    )
     from validation import required_tools
 
     resolved = resolve_config(args.configfile)
@@ -252,11 +258,17 @@ def command_explain(args: argparse.Namespace) -> int:
     enabled_mods = [
         m for m in (resolved.get("modules") or {}) if module_enabled(resolved, m)
     ]
+    n_bam = len(prealigned_bam_samples(rows))
+    n_sr_fq = len(short_align_samples(rows))
+    n_lr_fq = len(long_align_samples(rows))
 
     print(f"Active pointer : {meta['configfile']}")
     print(f"Run config     : {meta['run_config']}")
     print(f"Route          : {resolved.get('route')}")
-    print(f"Samples TSV    : {resolved.get('samples')} ({len(rows)} rows)")
+    print(
+        f"Samples TSV    : {resolved.get('samples')} "
+        f"({len(rows)} rows: {n_bam} BAM, {n_sr_fq} short-read FASTQ, {n_lr_fq} long-read FASTQ)"
+    )
     print(f"Reference YAML : {meta['reference_file']}")
     print(f"Results dir    : {resolved.get('results_dir')}")
     print(f"Enabled modules: {', '.join(enabled_mods) if enabled_mods else '(none)'}")

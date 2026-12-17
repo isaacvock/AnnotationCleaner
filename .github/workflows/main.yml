@@ -36,6 +36,9 @@ jobs:
             pyfaidx>=0.8
             matplotlib-base>=3.8
             samtools>=1.18
+            fastp>=0.23
+            star>=2.7.10b
+            minimap2>=2.26
             stringtie>=3.0.3
             salmon>=2.8.0
             kallisto>=0.50

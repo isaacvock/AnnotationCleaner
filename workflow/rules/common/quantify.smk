@@ -68,7 +68,8 @@ elif QUANT_ENGINE == "salmon_fastq":
     rule salmon_fastq_quant:
         input:
             idx_dir=f"{RESULTS_DIR}/cache/salmon_idx/{{stage}}/index",
-            fq1=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_fastq_1"]
+            fq1=lambda wc: sample_quant_fq1(wc.sample),
+            fq2=lambda wc: sample_quant_fq2_list(wc.sample)
         output:
             quant=f"{RESULTS_DIR}/quant/{{stage}}/{{sample}}/quant.sf"
         wildcard_constraints:
@@ -85,16 +86,15 @@ elif QUANT_ENGINE == "salmon_fastq":
             workflow_file("envs/salmon.yaml")
         params:
             outdir=lambda wc: f"{RESULTS_DIR}/quant/{wc.stage}/{wc.sample}",
-            fq2=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_fastq_2"],
             libtype=lambda wc: salmon_libtype_arg(config, SAMPLE_BY_ID[wc.sample]),
             flags=lambda wc: render_salmon_quant_flags(config, is_genome_bam=False)
         shell:
             """
             set -euo pipefail
             mkdir -p {params.outdir:q} $(dirname {log:q})
-            if [ -n "{params.fq2}" ]; then
+            if [ -n "{input.fq2}" ]; then
                 salmon quant -p {threads} -i {input.idx_dir:q} -l {params.libtype:q} \
-                    -1 {input.fq1:q} -2 "{params.fq2}" {params.flags} -o {params.outdir:q} > {log:q} 2>&1
+                    -1 {input.fq1:q} -2 {input.fq2:q} {params.flags} -o {params.outdir:q} > {log:q} 2>&1
             else
                 salmon quant -p {threads} -i {input.idx_dir:q} -l {params.libtype:q} \
                     -r {input.fq1:q} {params.flags} -o {params.outdir:q} > {log:q} 2>&1
@@ -133,7 +133,8 @@ elif QUANT_ENGINE == "kallisto":
     rule kallisto_fastq_quant:
         input:
             idx=f"{RESULTS_DIR}/cache/kallisto_idx/{{stage}}/transcripts.kidx",
-            fq1=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_fastq_1"]
+            fq1=lambda wc: sample_quant_fq1(wc.sample),
+            fq2=lambda wc: sample_quant_fq2_list(wc.sample)
         output:
             quant=f"{RESULTS_DIR}/quant/{{stage}}/{{sample}}/abundance.tsv"
         wildcard_constraints:
@@ -150,7 +151,6 @@ elif QUANT_ENGINE == "kallisto":
             workflow_file("envs/kallisto.yaml")
         params:
             outdir=lambda wc: f"{RESULTS_DIR}/quant/{wc.stage}/{wc.sample}",
-            fq2=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_fastq_2"],
             flen=lambda wc: int((tool_profile(config, "kallisto").get("params") or {}).get("single_fragment_length", 200)),
             fsd=lambda wc: int((tool_profile(config, "kallisto").get("params") or {}).get("single_fragment_sd", 30)),
             strand_flag=lambda wc: (
@@ -163,9 +163,9 @@ elif QUANT_ENGINE == "kallisto":
             """
             set -euo pipefail
             mkdir -p {params.outdir:q} $(dirname {log:q})
-            if [ -n "{params.fq2}" ]; then
+            if [ -n "{input.fq2}" ]; then
                 kallisto quant -t {threads} -i {input.idx:q} -o {params.outdir:q} \
-                    {params.strand_flag} {params.extra} {input.fq1:q} "{params.fq2}" > {log:q} 2>&1
+                    {params.strand_flag} {params.extra} {input.fq1:q} {input.fq2:q} > {log:q} 2>&1
             else
                 kallisto quant -t {threads} -i {input.idx:q} -o {params.outdir:q} \
                     --single -l {params.flen} -s {params.fsd} {params.strand_flag} {params.extra} {input.fq1:q} > {log:q} 2>&1

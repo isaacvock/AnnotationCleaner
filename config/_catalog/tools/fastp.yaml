@@ -1,0 +1,16 @@
+# fastp short-read adapter and quality trimming settings (used when samples
+# provide short_rna, end_5p, or end_3p FASTQ inputs and alignment.trim_short_reads: true).
+# Adapter policy is configured under modules.alignment.adapters in the run config.
+# Docs: https://github.com/OpenGene/fastp
+tool: fastp
+version: "1"
+
+params:
+  qualified_quality_phred: 20
+  length_required: 20
+  unqualified_percent_limit: 40
+  cut_front: false
+  cut_tail: false
+  cut_right: false
+
+extra: ""

@@ -93,6 +93,44 @@ def sample_map(rows: list[dict[str, str]]) -> dict[str, dict[str, str]]:
     return {r["sample_id"]: r for r in rows if r.get("sample_id")}
 
 
+SHORT_ALIGN_ROLES = {"short_rna", "end_5p", "end_3p"}
+
+
+def sample_has_bam(row: dict[str, str]) -> bool:
+    return bool(row.get("resolved_bam", "").strip())
+
+
+def sample_needs_alignment(row: dict[str, str]) -> bool:
+    """True when no pre-aligned BAM is supplied and FASTQ input is present."""
+    return (not sample_has_bam(row)) and bool(row.get("resolved_fastq_1", "").strip())
+
+
+def sample_is_paired_fastq(row: dict[str, str]) -> bool:
+    return bool(row.get("resolved_fastq_1", "").strip()) and bool(
+        row.get("resolved_fastq_2", "").strip()
+    )
+
+
+def prealigned_bam_samples(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [r for r in rows if sample_has_bam(r)]
+
+
+def short_align_samples(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [
+        r
+        for r in rows
+        if sample_needs_alignment(r) and r.get("assay_role") in SHORT_ALIGN_ROLES
+    ]
+
+
+def long_align_samples(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [
+        r
+        for r in rows
+        if sample_needs_alignment(r) and r.get("assay_role") == "long_rna"
+    ]
+
+
 def plan_stringtie_units(
     config: dict[str, Any], rows: list[dict[str, str]]
 ) -> list[dict[str, str]]:

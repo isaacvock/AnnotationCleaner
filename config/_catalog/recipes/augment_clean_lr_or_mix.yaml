@@ -18,6 +18,18 @@ results_dir: results/{{RUN_NAME}}
 seed: 42
 
 modules:
+  alignment:
+    short_aligner: star
+    long_aligner: minimap2
+    # Long-read minimap2 preset: auto | splice (ONT cDNA) | splice:hq (PacBio Iso-Seq/Kinnex) | ont_drna
+    long_read_preset: auto
+    use_splice_guide: true
+    trim_short_reads: true
+    adapters:
+      mode: auto
+      read1: ""
+      read2: ""
+
   end_calling:
     enabled: true
     use_long_read_ends: true
@@ -105,6 +117,11 @@ modules:
     require_monotonic_jcc: true
 
 resources:
+  fastp: {threads: 8, mem_mb: 8000, runtime_min: 120}
+  star_index: {threads: 16, mem_mb: 48000, runtime_min: 240}
+  star: {threads: 16, mem_mb: 48000, runtime_min: 240}
+  minimap2_index: {threads: 8, mem_mb: 24000, runtime_min: 120}
+  minimap2: {threads: 12, mem_mb: 24000, runtime_min: 240}
   samtools_sort: {threads: 8, mem_mb: 16000, runtime_min: 180}
   samtools_collate: {threads: 8, mem_mb: 16000, runtime_min: 180}
   bam_digest: {threads: 8, mem_mb: 16000, runtime_min: 180}

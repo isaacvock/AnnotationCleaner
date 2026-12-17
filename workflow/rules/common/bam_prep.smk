@@ -25,7 +25,8 @@ rule normalize_reference_gtf:
 
 rule prepare_coord_bam:
     input:
-        bam=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_bam"]
+        bam=lambda wc: sample_source_bam(wc.sample),
+        bai=lambda wc: sample_source_bai_inputs(wc.sample)
     output:
         bam=f"{RESULTS_DIR}/cache/coord_bam/{{sample}}.bam",
         bai=f"{RESULTS_DIR}/cache/coord_bam/{{sample}}.bam.bai"
@@ -70,7 +71,7 @@ rule prepare_coord_bam:
 if QUANT_ENGINE == "salmon_bam":
     rule collate_bam_for_salmon:
         input:
-            bam=lambda wc: SAMPLE_BY_ID[wc.sample]["resolved_bam"]
+            bam=lambda wc: sample_source_bam(wc.sample)
         output:
             bam=temp(f"{RESULTS_DIR}/cache/collated_bam/{{sample}}.collated.bam")
         wildcard_constraints:

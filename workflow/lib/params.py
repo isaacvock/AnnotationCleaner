@@ -113,3 +113,171 @@ def render_salmon_quant_flags(config: dict[str, Any], is_genome_bam: bool) -> st
     if extra:
         flags.append(extra)
     return " ".join(flags)
+
+
+def alignment_module_config(config: dict[str, Any]) -> dict[str, Any]:
+    aln = (config.get("modules") or {}).get("alignment") or {}
+    return aln if isinstance(aln, dict) else {}
+
+
+def alignment_trim_enabled(config: dict[str, Any]) -> bool:
+    return bool(alignment_module_config(config).get("trim_short_reads", True))
+
+
+def alignment_splice_guide_enabled(config: dict[str, Any]) -> bool:
+    return bool(alignment_module_config(config).get("use_splice_guide", True))
+
+
+def render_fastp_args(config: dict[str, Any], is_paired: bool) -> str:
+    prof = tool_profile(config, "fastp")
+    params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
+    adapters = alignment_module_config(config).get("adapters")
+    adapters = adapters if isinstance(adapters, dict) else {}
+
+    args: list[str] = []
+    if params.get("qualified_quality_phred") is not None:
+        args.extend(["--qualified_quality_phred", str(params["qualified_quality_phred"])])
+    if params.get("length_required") is not None:
+        args.extend(["--length_required", str(params["length_required"])])
+    if params.get("unqualified_percent_limit") is not None:
+        args.extend(["--unqualified_percent_limit", str(params["unqualified_percent_limit"])])
+    if bool(params.get("cut_front", False)):
+        args.append("--cut_front")
+    if bool(params.get("cut_tail", False)):
+        args.append("--cut_tail")
+    if bool(params.get("cut_right", False)):
+        args.append("--cut_right")
+
+    mode = str(adapters.get("mode", "auto") or "auto").strip().lower()
+    a_r1 = str(adapters.get("read1", "") or "").strip()
+    a_r2 = str(adapters.get("read2", "") or "").strip()
+    if mode == "none":
+        args.append("--disable_adapter_trimming")
+    elif mode == "explicit":
+        if a_r1:
+            args.extend(["--adapter_sequence", a_r1])
+        if is_paired and a_r2:
+            args.extend(["--adapter_sequence_r2", a_r2])
+    else:
+        if is_paired:
+            args.append("--detect_adapter_for_pe")
+
+    extra = tool_extra(config, "fastp")
+    if extra:
+        args.append(extra)
+    return " ".join(args)
+
+
+def configured_star_sa_nbases(config: dict[str, Any]) -> str:
+    prof = tool_profile(config, "star")
+    idx_p = ((prof.get("params") or {}).get("index") or {}) if isinstance(prof.get("params"), dict) else {}
+    raw = idx_p.get("genomeSAindexNbases")
+    if raw is None or str(raw).strip() == "":
+        return ""
+    return str(int(raw))
+
+
+def render_star_index_args(config: dict[str, Any], has_gtf: bool = True) -> str:
+    prof = tool_profile(config, "star")
+    idx_p = ((prof.get("params") or {}).get("index") or {}) if isinstance(prof.get("params"), dict) else {}
+    args: list[str] = []
+    if has_gtf and idx_p.get("sjdbOverhang") is not None and str(idx_p.get("sjdbOverhang")).strip() != "":
+        args.extend(["--sjdbOverhang", str(int(idx_p["sjdbOverhang"]))])
+    extra = tool_extra(config, "star", section="index")
+    if extra:
+        args.append(extra)
+    return " ".join(args)
+
+
+def render_star_align_args(config: dict[str, Any], is_gzipped: bool) -> str:
+    prof = tool_profile(config, "star")
+    aln_p = ((prof.get("params") or {}).get("align") or {}) if isinstance(prof.get("params"), dict) else {}
+    args: list[str] = ["--outSAMtype", "BAM", "SortedByCoordinate"]
+    if is_gzipped:
+        args.extend(["--readFilesCommand", "'gzip -dc'"])
+    for key, default in (
+        ("outFilterMultimapNmax", 20),
+        ("outFilterMismatchNoverReadLmax", 0.04),
+        ("alignSJoverhangMin", 8),
+        ("alignSJDBoverhangMin", 1),
+        ("alignEndsType", "Local"),
+    ):
+        val = aln_p.get(key, default)
+        if val is not None and str(val).strip() != "":
+            args.extend([f"--{key}", str(val).strip()])
+
+    attrs = str(aln_p.get("outSAMattributes", "NH HI AS NM MD") or "").strip()
+    if attrs:
+        args.append("--outSAMattributes")
+        args.extend(attrs.split())
+
+    strand_field = str(aln_p.get("outSAMstrandField", "intronMotif") or "").strip()
+    if strand_field and strand_field.lower() != "none":
+        args.extend(["--outSAMstrandField", strand_field])
+
+    extra = tool_extra(config, "star", section="align")
+    if extra:
+        args.append(extra)
+    return " ".join(args)
+
+
+def effective_minimap2_preset(config: dict[str, Any], sample_row: dict[str, str]) -> str:
+    row_p = str(sample_row.get("long_read_preset", "") or "").strip().lower()
+    if row_p and row_p != "auto":
+        return row_p
+    mod_p = str(alignment_module_config(config).get("long_read_preset", "auto") or "auto").strip().lower()
+    if mod_p and mod_p != "auto":
+        return mod_p
+    prof = tool_profile(config, "minimap2")
+    params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
+    tool_p = str(params.get("preset", "splice") or "splice").strip().lower()
+    return tool_p if tool_p != "auto" else "splice"
+
+
+def minimap2_preset_slug(preset: str) -> str:
+    return preset.strip().lower().replace(":", "_")
+
+
+def render_minimap2_index_args(config: dict[str, Any], preset_slug: str) -> str:
+    if preset_slug == "ont_drna":
+        args = ["-x", "splice", "-k14"]
+    elif preset_slug == "splice_hq":
+        args = ["-x", "splice:hq"]
+    else:
+        args = ["-x", "splice"]
+    extra = tool_extra(config, "minimap2", section="index")
+    if extra:
+        args.append(extra)
+    return " ".join(args)
+
+
+def render_minimap2_align_args(config: dict[str, Any], sample_row: dict[str, str]) -> str:
+    preset = effective_minimap2_preset(config, sample_row)
+    strand = sample_row.get("strandedness", "auto")
+    prof = tool_profile(config, "minimap2")
+    params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
+
+    if preset == "ont_drna":
+        args = ["-ax", "splice", "-uf", "-k14"]
+    elif preset == "splice:hq":
+        args = ["-ax", "splice:hq"]
+        if strand == "forward":
+            args.append("-uf")
+    else:
+        args = ["-ax", "splice"]
+        if strand == "forward":
+            args.append("-uf")
+
+    args.append("--MD")
+    if not bool(params.get("secondary", False)):
+        args.append("--secondary=no")
+    max_intron = str(params.get("max_intron_len", "200k") or "").strip()
+    if max_intron:
+        args.extend(["-G", max_intron])
+    if alignment_splice_guide_enabled(config) and params.get("junc_bonus") is not None:
+        args.extend(["--junc-bonus", str(int(params["junc_bonus"]))])
+
+    extra = tool_extra(config, "minimap2", section="align")
+    if extra:
+        args.append(extra)
+    return " ".join(args)

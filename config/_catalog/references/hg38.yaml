@@ -17,3 +17,11 @@ reference:
   # chain matches a transcript in catalog_gtf inherits its official transcript_id, gene_id,
   # gene_name, biotype, and verified CDS while still allowing 5'/3' UTR refinement.
   catalog_gtf:
+
+  # OPTIONAL: Pre-built STAR genomeDir for short-read FASTQ alignment.
+  # Leave blank to build automatically under results/<run>/cache/indices/star when needed.
+  star_index:
+
+  # OPTIONAL: Pre-built minimap2 index (.mmi) for long-read FASTQ alignment.
+  # Leave blank to build automatically under results/<run>/cache/indices/minimap2 when needed.
+  minimap2_index:

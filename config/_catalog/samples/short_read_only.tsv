@@ -1,16 +1,18 @@
 # Multi-sample short-read RNA-seq sample manifest for AnnotationCleaner.
+# Each sample row may provide EITHER a pre-aligned `bam` (used as-is) OR raw `fastq_1`
+# (+ optional `fastq_2` for paired-end), and a single run can freely mix BAM and FASTQ rows.
 # Columns:
 #   sample_id     Unique sample identifier
-#   condition     Biological condition / treatment group (used by cohort fastJCC & intronic EB concordance)
+#   condition     Biological condition / treatment group
 #   assay_role    short_rna | long_rna | end_5p | end_3p
 #   pair_group    Optional biological replicate tag pairing short_rna + long_rna for StringTie --mix
-#   bam           Path to genome-aligned BAM (coordinate-sorted or unsorted)
-#   fastq_1       Optional R1 FASTQ (only required when quantifier.engine is salmon_fastq or kallisto)
-#   fastq_2       Optional R2 FASTQ (leave blank for single-end)
-#   sj_tab        Optional STAR SJ.out.tab (extracted automatically during single-pass BAM digest if blank)
+#   bam           Path to genome-aligned BAM (leave blank if aligning from fastq_1/fastq_2)
+#   fastq_1       Path to R1 FASTQ or single-end/long-read FASTQ (aligned automatically when bam is blank)
+#   fastq_2       Optional R2 FASTQ for paired-end short reads (leave blank for single-end)
+#   sj_tab        Optional STAR SJ.out.tab (extracted automatically if blank)
 #   strandedness  reverse | forward | unstranded | auto
 sample_id	condition	assay_role	pair_group	bam	fastq_1	fastq_2	sj_tab	strandedness
-WT_rep1	WT	short_rna	WT_1	path/to/WT_rep1.bam			path/to/WT_rep1.SJ.out.tab	reverse
-WT_rep2	WT	short_rna	WT_2	path/to/WT_rep2.bam			path/to/WT_rep2.SJ.out.tab	reverse
-KO_rep1	KO	short_rna	KO_1	path/to/KO_rep1.bam			path/to/KO_rep1.SJ.out.tab	reverse
-KO_rep2	KO	short_rna	KO_2	path/to/KO_rep2.bam			path/to/KO_rep2.SJ.out.tab	reverse
+WT_rep1	WT	short_rna	WT_1	path/to/WT_rep1.bam				reverse
+WT_rep2	WT	short_rna	WT_2		path/to/WT_rep2_R1.fastq.gz	path/to/WT_rep2_R2.fastq.gz		reverse
+KO_rep1	KO	short_rna	KO_1	path/to/KO_rep1.bam				reverse
+KO_rep2	KO	short_rna	KO_2		path/to/KO_rep2_R1.fastq.gz	path/to/KO_rep2_R2.fastq.gz		reverse

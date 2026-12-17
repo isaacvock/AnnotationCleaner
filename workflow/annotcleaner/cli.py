@@ -73,6 +73,36 @@ def cmd_normalize_reference(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gtf_to_junc_bed(args: argparse.Namespace) -> int:
+    """Export multi-exon transcripts in standard 12-column BED12 format for `minimap2 --junc-bed`."""
+    tg = load_gtf(args.gtf, drop_unstranded=True, min_spliced_length=1)
+    out_p = Path(args.output)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for tx in tg.iter_transcripts():
+        if len(tx.exons) < 2:
+            continue
+        c_start = tx.start - 1
+        c_end = tx.end
+        b_cnt = len(tx.exons)
+        b_sizes = ",".join(str(e - s + 1) for s, e in tx.exons)
+        b_starts = ",".join(str(s - tx.start) for s, e in tx.exons)
+        rows.append(
+            (
+                tx.chrom,
+                c_start,
+                c_end,
+                f"{tx.chrom}\t{c_start}\t{c_end}\t{tx.transcript_id}\t0\t{tx.strand}\t"
+                f"{c_start}\t{c_end}\t0\t{b_cnt}\t{b_sizes}\t{b_starts}\n",
+            )
+        )
+    rows.sort(key=lambda item: (item[0], item[1], item[2]))
+    with out_p.open("w", encoding="utf-8", newline="\n") as fh:
+        for _, _, _, line in rows:
+            fh.write(line)
+    return 0
+
+
 def cmd_bam_digest(args: argparse.Namespace) -> int:
     dig = build_sample_bam_digest(
         bam_path=args.bam,
@@ -97,10 +127,16 @@ def cmd_call_ends(args: argparse.Namespace) -> int:
     use_lr = bool(end_cfg.get("use_long_read_ends", True))
     dlr = _load_digests(dig_dir, long_rna_samples(rows)) if use_lr else []
 
+    coord_dir = Path(args.coord_bam_dir) if args.coord_bam_dir else None
     link_bams = []
     for r in end_5p_samples(rows) + end_3p_samples(rows) + (long_rna_samples(rows) if use_lr else []):
-        if r.get("resolved_bam"):
-            link_bams.append((r["resolved_bam"], r["assay_role"], r["strandedness"]))
+        cand_bam = (
+            str(coord_dir / f"{r['sample_id']}.bam")
+            if (coord_dir is not None and (coord_dir / f"{r['sample_id']}.bam").exists())
+            else r.get("resolved_bam", "")
+        )
+        if cand_bam and Path(cand_bam).exists():
+            link_bams.append((cand_bam, r["assay_role"], r["strandedness"]))
 
     tg = load_gtf(args.gtf)
     cat = call_tss_and_cpas_peaks(
@@ -474,6 +510,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_norm.add_argument("--gtf", required=True)
     p_norm.add_argument("--output", required=True)
 
+    p_jbed = sub.add_parser("gtf-to-junc-bed")
+    p_jbed.add_argument("--gtf", required=True)
+    p_jbed.add_argument("--output", required=True)
+
     p_dig = sub.add_parser("bam-digest")
     p_dig.add_argument("--bam", required=True)
     p_dig.add_argument("--sample-id", required=True)
@@ -491,6 +531,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ends.add_argument("--out-peaks-tsv", required=True)
     p_ends.add_argument("--out-ptf", required=True)
     p_ends.add_argument("--out-features-gtf", required=True)
+    p_ends.add_argument("--coord-bam-dir", default=None)
 
     p_prn = sub.add_parser("prune-stage1")
     p_prn.add_argument("--configfile", required=True)
@@ -554,6 +595,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     dispatch = {
         "normalize-reference": cmd_normalize_reference,
+        "gtf-to-junc-bed": cmd_gtf_to_junc_bed,
         "bam-digest": cmd_bam_digest,
         "call-ends": cmd_call_ends,
         "prune-stage1": cmd_prune_stage1,

@@ -35,3 +35,13 @@ def primary_gtf_path(config: dict[str, Any]) -> str:
 def catalog_gtf_path(config: dict[str, Any]) -> str:
     p = resolve_ref_path(config, (config.get("reference") or {}).get("catalog_gtf"))
     return p.as_posix() if p is not None else ""
+
+
+def star_index_path(config: dict[str, Any]) -> str:
+    p = resolve_ref_path(config, (config.get("reference") or {}).get("star_index"))
+    return p.as_posix() if p is not None else ""
+
+
+def minimap2_index_path(config: dict[str, Any]) -> str:
+    p = resolve_ref_path(config, (config.get("reference") or {}).get("minimap2_index"))
+    return p.as_posix() if p is not None else ""

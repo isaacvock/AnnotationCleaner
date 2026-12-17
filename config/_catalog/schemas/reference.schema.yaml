@@ -5,3 +5,5 @@ required_fields:
   - gtf
 optional_fields:
   - catalog_gtf
+  - star_index
+  - minimap2_index

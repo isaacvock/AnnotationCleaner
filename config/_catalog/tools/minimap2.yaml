@@ -1,0 +1,24 @@
+# minimap2 spliced long-read alignment settings (used when long_rna samples
+# provide FASTQ inputs instead of pre-aligned BAMs).
+# AnnotationCleaner supplies threads, --MD, optional --junc-bed splice guidance,
+# and coordinate-sorted BAM output via samtools sort.
+# Docs: https://lh3.github.io/minimap2/minimap2.html
+tool: minimap2
+version: "1"
+
+params:
+  # Default preset when neither sample `long_read_preset` nor `modules.alignment.long_read_preset` overrides it:
+  #   splice    -> ONT cDNA or general long-read RNA-seq (-ax splice)
+  #   splice:hq -> PacBio Iso-Seq / Kinnex HiFi (-ax splice:hq)
+  #   ont_drna  -> ONT direct RNA (-ax splice -uf -k14)
+  preset: splice
+  # Suppress secondary alignments (--secondary=no) to avoid chimeric multi-locus assembly noise.
+  secondary: false
+  # Max intron length (-G)
+  max_intron_len: "200k"
+  # Annotated junction bonus applied when modules.alignment.use_splice_guide is true
+  junc_bonus: 9
+
+extra:
+  index: ""
+  align: ""

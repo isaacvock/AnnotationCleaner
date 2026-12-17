@@ -23,10 +23,14 @@ WORKFLOW_LIB_MODULES = [
 # Register every workflow asset at top-level Snakefile load time for Snakedeploy & cluster workers
 WORKFLOW_ASSETS = [
     "envs/annotcleaner.yaml",
+    "envs/fastp.yaml",
+    "envs/star.yaml",
+    "envs/minimap2.yaml",
     "envs/stringtie.yaml",
     "envs/salmon.yaml",
     "envs/kallisto.yaml",
     "envs/samtools.yaml",
+    "rules/common/align_fastq.smk",
     "rules/common/bam_prep.smk",
     "rules/common/end_peaks.smk",
     "rules/common/quantify.smk",
@@ -88,7 +92,17 @@ module_enabled = annotcleaner_config.module_enabled
 resolve_config_from_mapping = annotcleaner_config.resolve_config_from_mapping
 
 from params import (
+    alignment_splice_guide_enabled,
+    alignment_trim_enabled,
+    configured_star_sa_nbases,
+    effective_minimap2_preset,
+    minimap2_preset_slug,
+    render_fastp_args,
+    render_minimap2_align_args,
+    render_minimap2_index_args,
     render_salmon_quant_flags,
+    render_star_align_args,
+    render_star_index_args,
     render_stringtie_assembly_args,
     resource_value,
     salmon_libtype_arg,
@@ -96,14 +110,25 @@ from params import (
     tool_extra,
     tool_profile,
 )
-from refs import catalog_gtf_path, fasta_path, genome_slug, primary_gtf_path
+from refs import (
+    catalog_gtf_path,
+    fasta_path,
+    genome_slug,
+    minimap2_index_path,
+    primary_gtf_path,
+    star_index_path,
+)
 from samples import (
     end_3p_samples,
     end_5p_samples,
     load_samples,
+    long_align_samples,
     long_rna_samples,
     plan_stringtie_units,
+    sample_has_bam,
+    sample_is_paired_fastq,
     sample_map,
+    short_align_samples,
     short_rna_samples,
 )
 from validation import validate_resolved_config
@@ -148,6 +173,18 @@ END_3P_IDS = [r["sample_id"] for r in END_3P_ROWS]
 FASTA_FILE = fasta_path(config)
 PRIMARY_GTF = primary_gtf_path(config)
 CATALOG_GTF = catalog_gtf_path(config)
+CONFIGURED_STAR_INDEX = star_index_path(config)
+CONFIGURED_MINIMAP2_INDEX = minimap2_index_path(config)
+
+SHORT_ALIGN_ROWS = short_align_samples(SAMPLES)
+LONG_ALIGN_ROWS = long_align_samples(SAMPLES)
+SHORT_ALIGN_IDS = [r["sample_id"] for r in SHORT_ALIGN_ROWS]
+SHORT_ALIGN_PE_IDS = [r["sample_id"] for r in SHORT_ALIGN_ROWS if sample_is_paired_fastq(r)]
+SHORT_ALIGN_SE_IDS = [r["sample_id"] for r in SHORT_ALIGN_ROWS if not sample_is_paired_fastq(r)]
+LONG_ALIGN_IDS = [r["sample_id"] for r in LONG_ALIGN_ROWS]
+
+ALIGN_TRIM_SHORT = alignment_trim_enabled(config)
+ALIGN_USE_SPLICE_GUIDE = alignment_splice_guide_enabled(config)
 
 STAGE0_GTF = f"{RESULTS_DIR}/annotations/stage0_reference.gtf"
 STAGE1_GTF = f"{RESULTS_DIR}/annotations/stage1_candidate.gtf"
@@ -190,6 +227,55 @@ def rule_res(name: str, key: str, default: int) -> int:
     return resource_value(config, name, key, default)
 
 
+def sample_source_bam(sample_id: str) -> str:
+    """Return pre-aligned BAM as-is when supplied, or aligned BAM path for FASTQ samples."""
+    row = SAMPLE_BY_ID[sample_id]
+    if sample_has_bam(row):
+        return row["resolved_bam"]
+    if row["assay_role"] == "long_rna":
+        return f"{RESULTS_DIR}/aligned/long/{sample_id}.bam"
+    return f"{RESULTS_DIR}/aligned/short/{sample_id}.bam"
+
+
+def sample_source_bai_inputs(sample_id: str) -> list[str]:
+    row = SAMPLE_BY_ID[sample_id]
+    if sample_has_bam(row):
+        return []
+    if row["assay_role"] == "long_rna":
+        return [f"{RESULTS_DIR}/aligned/long/{sample_id}.bam.bai"]
+    return [f"{RESULTS_DIR}/aligned/short/{sample_id}.bam.bai"]
+
+
+def short_align_fastq_inputs(sample_id: str) -> list[str]:
+    row = SAMPLE_BY_ID[sample_id]
+    is_pe = sample_is_paired_fastq(row)
+    if ALIGN_TRIM_SHORT:
+        if is_pe:
+            return [
+                f"{RESULTS_DIR}/cache/trimmed_fastq/{sample_id}_R1.fastq.gz",
+                f"{RESULTS_DIR}/cache/trimmed_fastq/{sample_id}_R2.fastq.gz",
+            ]
+        return [f"{RESULTS_DIR}/cache/trimmed_fastq/{sample_id}_R1.fastq.gz"]
+    if is_pe:
+        return [row["resolved_fastq_1"], row["resolved_fastq_2"]]
+    return [row["resolved_fastq_1"]]
+
+
+def sample_quant_fq1(sample_id: str) -> str:
+    if ALIGN_TRIM_SHORT and sample_id in SHORT_ALIGN_IDS:
+        return f"{RESULTS_DIR}/cache/trimmed_fastq/{sample_id}_R1.fastq.gz"
+    return SAMPLE_BY_ID[sample_id]["resolved_fastq_1"]
+
+
+def sample_quant_fq2_list(sample_id: str) -> list[str]:
+    row = SAMPLE_BY_ID[sample_id]
+    if not row.get("resolved_fastq_2"):
+        return []
+    if ALIGN_TRIM_SHORT and sample_id in SHORT_ALIGN_PE_IDS:
+        return [f"{RESULTS_DIR}/cache/trimmed_fastq/{sample_id}_R2.fastq.gz"]
+    return [row["resolved_fastq_2"]]
+
+
 def stage_quant_path(stage: str, sample_id: str) -> str:
     if QUANT_ENGINE == "kallisto":
         return f"{RESULTS_DIR}/quant/{stage}/{sample_id}/abundance.tsv"
@@ -226,6 +312,7 @@ rule all:
         PIPELINE_TARGETS
 
 
+include: workflow_file("rules/common/align_fastq.smk")
 include: workflow_file("rules/common/bam_prep.smk")
 include: workflow_file("rules/common/end_peaks.smk")
 

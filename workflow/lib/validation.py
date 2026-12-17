@@ -4,7 +4,13 @@ from pathlib import Path
 from typing import Any
 
 from refs import resolve_ref_path
-from samples import long_rna_samples, plan_stringtie_units, short_rna_samples
+from samples import (
+    long_align_samples,
+    long_rna_samples,
+    plan_stringtie_units,
+    short_align_samples,
+    short_rna_samples,
+)
 
 ALLOWED_ROUTES = {"prune_reference", "augment_reference"}
 ALLOWED_ROLES = {"short_rna", "long_rna", "end_5p", "end_3p"}
@@ -19,6 +25,10 @@ ALLOWED_ASSEMBLY_MODES = {
     "two_stage_lr_then_sr",
 }
 ALLOWED_MERGER_ENGINES = {"native", "stringtie"}
+ALLOWED_SHORT_ALIGNERS = {"star"}
+ALLOWED_LONG_ALIGNERS = {"minimap2"}
+ALLOWED_LR_PRESETS = {"auto", "splice", "splice:hq", "ont_drna"}
+ALLOWED_ADAPTER_MODES = {"auto", "explicit", "none"}
 
 
 def _mod(config: dict[str, Any], name: str) -> dict[str, Any]:
@@ -32,6 +42,13 @@ def _enabled(config: dict[str, Any], name: str) -> bool:
 
 def required_tools(config: dict[str, Any], samples: list[dict[str, str]]) -> list[str]:
     tools = {"samtools"}
+    aln_cfg = _mod(config, "alignment")
+    if short_align_samples(samples):
+        tools.add("star")
+        if bool(aln_cfg.get("trim_short_reads", True)):
+            tools.add("fastp")
+    if long_align_samples(samples):
+        tools.add("minimap2")
     if _enabled(config, "assembly") or config.get("route") == "augment_reference":
         tools.add("stringtie")
     if _enabled(config, "quantification"):
@@ -65,12 +82,18 @@ def validate_resolved_config(
     if not config.get("results_dir"):
         errors.append("Run config must define results_dir")
 
-    req_cols = {"sample_id", "condition", "assay_role", "bam", "strandedness"}
-    if sample_fields is not None and not req_cols.issubset(set(sample_fields)):
-        missing_cols = sorted(req_cols - set(sample_fields))
-        errors.append(
-            f"Samples TSV is missing required column(s): {', '.join(missing_cols)}"
-        )
+    req_cols = {"sample_id", "condition", "assay_role", "strandedness"}
+    if sample_fields is not None:
+        field_set = set(sample_fields)
+        if not req_cols.issubset(field_set):
+            missing_cols = sorted(req_cols - field_set)
+            errors.append(
+                f"Samples TSV is missing required column(s): {', '.join(missing_cols)}"
+            )
+        if not ({"bam", "fastq_1"} & field_set):
+            errors.append(
+                "Samples TSV must include at least one input column ('bam' and/or 'fastq_1')"
+            )
 
     if not samples:
         errors.append("Samples TSV must contain at least one sample row")
@@ -103,10 +126,37 @@ def validate_resolved_config(
             )
 
         bam_p = row.get("resolved_bam", "")
-        if not bam_p:
-            errors.append(f"Sample '{sid}' must provide a bam path")
-        elif not Path(bam_p).exists():
-            warnings.append(f"BAM path for sample '{sid}' does not exist yet: {row.get('bam')}")
+        fq1_p = row.get("resolved_fastq_1", "")
+        fq2_p = row.get("resolved_fastq_2", "")
+        if not bam_p and not fq1_p:
+            errors.append(
+                f"Sample '{sid}' must provide either a 'bam' path or a 'fastq_1' path"
+            )
+        if bam_p and not Path(bam_p).exists():
+            warnings.append(
+                f"BAM path for sample '{sid}' does not exist yet: {row.get('bam')}"
+            )
+        if not bam_p and fq1_p:
+            if not Path(fq1_p).exists():
+                warnings.append(
+                    f"FASTQ R1 path for sample '{sid}' does not exist yet: {row.get('fastq_1')}"
+                )
+            if fq2_p:
+                if role == "long_rna":
+                    errors.append(
+                        f"Long-read sample '{sid}' ('long_rna') cannot specify paired-end fastq_2"
+                    )
+                elif not Path(fq2_p).exists():
+                    warnings.append(
+                        f"FASTQ R2 path for sample '{sid}' does not exist yet: {row.get('fastq_2')}"
+                    )
+
+        lr_preset = row.get("long_read_preset", "").strip().lower()
+        if lr_preset and lr_preset not in ALLOWED_LR_PRESETS:
+            errors.append(
+                f"Sample '{sid}' has invalid long_read_preset '{row.get('long_read_preset')}' "
+                f"(expected one of {sorted(ALLOWED_LR_PRESETS)})"
+            )
 
     sr_rows = short_rna_samples(samples)
     lr_rows = long_rna_samples(samples)
@@ -171,6 +221,32 @@ def validate_resolved_config(
                     f"assembly.merger.engine must be one of {sorted(ALLOWED_MERGER_ENGINES)}, got '{m_eng}'"
                 )
 
+    # Alignment module checks when any sample supplies FASTQ without BAM
+    aln_cfg = _mod(config, "alignment")
+    if aln_cfg:
+        s_aln = str(aln_cfg.get("short_aligner", "star")).lower()
+        if s_aln not in ALLOWED_SHORT_ALIGNERS:
+            errors.append(
+                f"alignment.short_aligner must be one of {sorted(ALLOWED_SHORT_ALIGNERS)}, got '{s_aln}'"
+            )
+        l_aln = str(aln_cfg.get("long_aligner", "minimap2")).lower()
+        if l_aln not in ALLOWED_LONG_ALIGNERS:
+            errors.append(
+                f"alignment.long_aligner must be one of {sorted(ALLOWED_LONG_ALIGNERS)}, got '{l_aln}'"
+            )
+        lr_p = str(aln_cfg.get("long_read_preset", "auto")).lower()
+        if lr_p not in ALLOWED_LR_PRESETS:
+            errors.append(
+                f"alignment.long_read_preset must be one of {sorted(ALLOWED_LR_PRESETS)}, got '{lr_p}'"
+            )
+        adapters = aln_cfg.get("adapters")
+        if isinstance(adapters, dict):
+            amode = str(adapters.get("mode", "auto")).lower()
+            if amode not in ALLOWED_ADAPTER_MODES:
+                errors.append(
+                    f"alignment.adapters.mode must be one of {sorted(ALLOWED_ADAPTER_MODES)}, got '{amode}'"
+                )
+
     # Reference checks
     ref = config.get("reference") or {}
     if not ref.get("fasta"):
@@ -188,6 +264,18 @@ def validate_resolved_config(
         if cat_p is not None and not cat_p.exists():
             warnings.append(
                 f"Optional catalog_gtf path does not exist yet: {ref['catalog_gtf']}"
+            )
+    if ref.get("star_index"):
+        si_p = resolve_ref_path(config, str(ref["star_index"]))
+        if si_p is not None and not si_p.exists():
+            warnings.append(
+                f"Configured star_index directory does not exist yet: {ref['star_index']}"
+            )
+    if ref.get("minimap2_index"):
+        mi_p = resolve_ref_path(config, str(ref["minimap2_index"]))
+        if mi_p is not None and not mi_p.exists():
+            warnings.append(
+                f"Configured minimap2_index file does not exist yet: {ref['minimap2_index']}"
             )
 
     # Tool profile checks

@@ -3,6 +3,14 @@ if END_CALLING_ACTIVE:
         input:
             gtf=STAGE0_GTF,
             fasta=FASTA_FILE,
+            bams=[
+                f"{RESULTS_DIR}/cache/coord_bam/{sid}.bam"
+                for sid in END_DIGEST_SAMPLE_IDS
+            ],
+            bais=[
+                f"{RESULTS_DIR}/cache/coord_bam/{sid}.bam.bai"
+                for sid in END_DIGEST_SAMPLE_IDS
+            ],
             digests=[
                 f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz"
                 for sid in END_DIGEST_SAMPLE_IDS
@@ -24,7 +32,8 @@ if END_CALLING_ACTIVE:
         params:
             cli=stage_annotcleaner_cli(),
             cfg=ACTIVE_CONFIGFILE,
-            digest_dir=f"{RESULTS_DIR}/cache/bam_digest"
+            digest_dir=f"{RESULTS_DIR}/cache/bam_digest",
+            coord_bam_dir=f"{RESULTS_DIR}/cache/coord_bam"
         shell:
             """
             set -euo pipefail
@@ -33,6 +42,7 @@ if END_CALLING_ACTIVE:
                 --configfile {params.cfg:q} \
                 --gtf {input.gtf:q} \
                 --digest-dir {params.digest_dir:q} \
+                --coord-bam-dir {params.coord_bam_dir:q} \
                 --out-catalog-json {output.json:q} \
                 --out-peaks-tsv {output.tsv:q} \
                 --out-ptf {output.ptf:q} \

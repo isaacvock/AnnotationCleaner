@@ -4,6 +4,9 @@ routes:
   prune_reference:
     description: "Route A: Prune unsupported isoforms from a comprehensive off-the-shelf reference (e.g., GENCODE/Ensembl) against pre-mRNA background and unique splice junctions, then optimize with fastJCC."
     toolbox:
+      - fastp
+      - star
+      - minimap2
       - samtools
       - salmon
       - kallisto
@@ -20,6 +23,9 @@ routes:
   augment_reference:
     description: "Route B: Augment a clean minimal backbone (e.g., MANE / primary_strict) with StringTie3 + barrier-protected merging, optional catalog_gtf ID/CDS promotion, and 3-stage fastJCC post-hoc surgery."
     toolbox:
+      - fastp
+      - star
+      - minimap2
       - samtools
       - stringtie
       - salmon
