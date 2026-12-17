@@ -1,11 +1,12 @@
 # Multimodal sample manifest supporting short_rna, long_rna, end_5p (TSS), and end_3p (CPAS) data.
-# Each row may provide either a pre-aligned `bam` (taken as-is) or raw `fastq_1` (+ optional `fastq_2`),
-# mixing short-read FASTQ alignment (STAR), long-read FASTQ alignment (minimap2), and BAMs in one run.
+# Each row may provide a pre-aligned `bam` (taken as-is), local `fastq_1` (+ optional `fastq_2`),
+# or an NCBI `sra_id` (+ `sra_layout`), mixing short-read alignment (STAR), long-read alignment
+# (minimap2), SRA downloads, and pre-aligned BAMs in one run.
 # When a short_rna and long_rna sample share a non-empty `pair_group` and assembly.mode is `auto` or `mixed`,
 # StringTie runs `--mix <short.bam> <long.bam>` on that pair automatically.
-sample_id	condition	assay_role	pair_group	bam	fastq_1	fastq_2	sj_tab	strandedness	long_read_preset
-WT_sr1	WT	short_rna	WT_1	path/to/WT_sr1.bam				reverse	
-WT_sr2	WT	short_rna	WT_2		path/to/WT_sr2_R1.fastq.gz	path/to/WT_sr2_R2.fastq.gz		reverse	
-WT_lr1	WT	long_rna	WT_1		path/to/WT_ont_reads.fastq.gz			forward	splice
-WT_3p1	WT	end_3p		path/to/WT_quantseq1.bam				forward	
-WT_5p1	WT	end_5p			path/to/WT_stripeseq1.fastq.gz			forward	
+sample_id	unit_id	condition	assay_role	pair_group	bam	fastq_1	fastq_2	sra_id	sra_layout	sj_tab	strandedness	long_read_preset
+WT_sr1	L001	WT	short_rna	WT_1	path/to/WT_sr1.bam						reverse	
+WT_sr2	L001	WT	short_rna	WT_2		path/to/WT_sr2_R1.fastq.gz	path/to/WT_sr2_R2.fastq.gz				reverse	
+WT_lr1	L001	WT	long_rna	WT_1		path/to/WT_ont_reads.fastq.gz					forward	splice
+WT_3p1	L001	WT	end_3p		path/to/WT_quantseq1.bam						forward	
+WT_5p1	L001	WT	end_5p					SRR000002	single		forward	

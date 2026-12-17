@@ -19,16 +19,19 @@ results_dir: results/{{RUN_NAME}}
 seed: 42
 
 modules:
+  trimming:
+    enabled: true
+    tool: fastp
+    adapters:
+      mode: auto
+      read1:
+      read2:
+
   alignment:
     short_aligner: star
     long_aligner: minimap2
     long_read_preset: auto
     use_splice_guide: true
-    trim_short_reads: true
-    adapters:
-      mode: auto
-      read1: ""
-      read2: ""
 
   end_calling:
     enabled: true
@@ -138,9 +141,11 @@ modules:
     allow_partial_orfs: false
 
 resources:
+  sra_tools: {threads: 8, mem_mb: 8000, runtime_min: 240}
   orfanage: {threads: 8, mem_mb: 12000, runtime_min: 60}
   td2: {threads: 8, mem_mb: 16000, runtime_min: 120}
   fastp: {threads: 8, mem_mb: 8000, runtime_min: 120}
+  cutadapt: {threads: 8, mem_mb: 8000, runtime_min: 120}
   star_index: {threads: 16, mem_mb: 48000, runtime_min: 240}
   star: {threads: 16, mem_mb: 48000, runtime_min: 240}
   minimap2_index: {threads: 8, mem_mb: 24000, runtime_min: 120}

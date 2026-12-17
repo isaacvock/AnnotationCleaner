@@ -1,10 +1,157 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+import shlex
 from typing import Any
+
+MULTI_STAGE_TOOL_SECTIONS: dict[str, set[str]] = {
+    "cutadapt": {"demultiplex", "trim"},
+    "kallisto": {"index", "quant"},
+    "minimap2": {"index", "align"},
+    "samtools": {"sort", "collate", "filter"},
+    "sra_tools": {"fasterq_dump"},
+    "star": {"index", "align"},
+    "stringtie": {"short_read", "long_read", "mixed", "merge"},
+    "td2": {"longorfs", "predict"},
+}
+
+
+def _dash(name: str) -> str:
+    return name.replace("_", "-")
+
+
+def _append_flag(parts: list[str], flag: str, value: Any) -> None:
+    if value is None or value == "":
+        return
+    if isinstance(value, bool):
+        if value:
+            parts.append(flag)
+        return
+    if isinstance(value, (list, tuple)):
+        parts.append(flag)
+        parts.extend(shlex.quote(str(item)) for item in value)
+        return
+    parts.extend([flag, shlex.quote(str(value))])
+
+
+def render_generic_params(params: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for key, value in params.items():
+        _append_flag(parts, f"--{_dash(key)}", value)
+    return " ".join(parts)
+
+
+def render_cutadapt(params: Mapping[str, Any]) -> str:
+    flag_map = {
+        "adapter_r1": "-a",
+        "adapter_r2": "-A",
+        "front_r1": "-g",
+        "front_r2": "-G",
+        "cut_r1": "-u",
+        "cut_r2": "-U",
+        "quality_cutoff": "-q",
+        "minimum_length": "-m",
+        "minimum_overlap": "-O",
+        "error_rate": "-e",
+        "times": "-n",
+        "nextseq_trim": "--nextseq-trim",
+        "poly_a": "--poly-a",
+        "match_read_wildcards": "--match-read-wildcards",
+    }
+    parts: list[str] = []
+    for key, value in params.items():
+        flag = flag_map.get(key, f"--{_dash(key)}")
+        if key in {"adapter_r1", "adapter_r2", "front_r1", "front_r2"} and isinstance(
+            value, (list, tuple)
+        ):
+            for item in value:
+                _append_flag(parts, flag, item)
+        else:
+            _append_flag(parts, flag, value)
+    return " ".join(parts)
+
+
+def render_fastp(params: Mapping[str, Any]) -> str:
+    flag_map = {
+        "qualified_quality_phred": "--qualified_quality_phred",
+        "unqualified_percent_limit": "--unqualified_percent_limit",
+        "length_required": "--length_required",
+        "cut_front": "--cut_front",
+        "cut_tail": "--cut_tail",
+        "cut_right": "--cut_right",
+        "detect_adapter_for_pe": "--detect_adapter_for_pe",
+        "disable_adapter_trimming": "--disable_adapter_trimming",
+        "adapter_sequence": "--adapter_sequence",
+        "adapter_sequence_r2": "--adapter_sequence_r2",
+    }
+    parts: list[str] = []
+    for key, value in params.items():
+        flag = flag_map.get(key, f"--{_dash(key)}")
+        _append_flag(parts, flag, value)
+    return " ".join(parts)
+
+
+def render_star(params: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for key, value in params.items():
+        if value is None or value == "":
+            continue
+        flag = f"--{key}"
+        if isinstance(value, bool):
+            if value:
+                parts.append(flag)
+            continue
+        if isinstance(value, (list, tuple)):
+            parts.append(flag)
+            parts.extend(shlex.quote(str(item)) for item in value)
+            continue
+        if isinstance(value, str) and " " in value:
+            parts.append(flag)
+            parts.extend(shlex.quote(piece) for piece in value.split())
+            continue
+        parts.extend([flag, shlex.quote(str(value))])
+    return " ".join(parts)
+
+
+def render_samtools_sort(params: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    mem = params.get("memory_per_thread") or params.get("sort_mem_per_thread")
+    if mem:
+        _append_flag(parts, "-m", mem)
+    return " ".join(parts)
+
+
+def render_salmon(params: Mapping[str, Any]) -> str:
+    flag_map = {
+        "library_type": "-l",
+        "seq_bias": "--seqBias",
+        "gc_bias": "--gcBias",
+        "pos_bias": "--posBias",
+        "use_em": "--useEM",
+        "validate_mappings": "--validateMappings",
+        "num_bootstraps": "--numBootstraps",
+        "num_gibbs_samples": "--numGibbsSamples",
+        "gene_map": "--geneMap",
+    }
+    parts: list[str] = []
+    for key, value in params.items():
+        if key in {"num_bootstraps", "num_gibbs_samples"} and value in (None, "", 0, "0"):
+            continue
+        flag = flag_map.get(key, f"--{_dash(key)}")
+        _append_flag(parts, flag, value)
+    return " ".join(parts)
+
+
+RENDERERS = {
+    "cutadapt": render_cutadapt,
+    "fastp": render_fastp,
+    "star": render_star,
+    "salmon": render_salmon,
+}
 
 
 def resource_value(
-    config: dict[str, Any], rule_name: str, key: str, default: int
+    config: Mapping[str, Any], rule_name: str, key: str, default: int
 ) -> int:
     block = (config.get("resources") or {}).get(rule_name) or {}
     val = block.get(key, default)
@@ -14,21 +161,194 @@ def resource_value(
         return int(default)
 
 
-def tool_profile(config: dict[str, Any], name: str) -> dict[str, Any]:
+def tool_profile(config: Mapping[str, Any], name: str) -> dict[str, Any]:
     prof = (config.get("tools") or {}).get(name) or {}
     return prof if isinstance(prof, dict) else {}
 
 
 def tool_extra(
-    config: dict[str, Any], tool_name: str, section: str | None = None
+    config: Mapping[str, Any], tool_name: str, section: str | None = None
 ) -> str:
+    """Return verbatim CLI arguments, optionally scoped to one tool command stage."""
     extra = tool_profile(config, tool_name).get("extra", "")
-    if isinstance(extra, dict):
-        return str(extra.get(section or "", "") or "").strip()
-    return str(extra or "").strip()
+    if isinstance(extra, Mapping):
+        if section is None:
+            return str(extra.get("default") or "").strip()
+        return str(extra.get(section) or "").strip()
+    text = str(extra or "").strip()
+    if tool_name in MULTI_STAGE_TOOL_SECTIONS and text:
+        raise ValueError(
+            f"Tool '{tool_name}' has multiple stages and requires a stage mapping for "
+            f"tools/{tool_name}.yaml extra ({sorted(MULTI_STAGE_TOOL_SECTIONS[tool_name])})"
+        )
+    if tool_name == "salmon" and section == "index":
+        return ""
+    return text
 
 
-def stringtie_binary(config: dict[str, Any]) -> str:
+def module_tool_extra(
+    config: Mapping[str, Any], module: str, tool: str, section: str | None = None
+) -> str:
+    """Combine base tool extras with optional module-local extras."""
+    base = tool_extra(config, tool, section)
+    mod_cfg = ((config.get("modules") or {}).get(module) or {})
+    module_extra: Any = mod_cfg.get("extra", "") if isinstance(mod_cfg, Mapping) else ""
+    if isinstance(module_extra, Mapping):
+        module_extra = module_extra.get(section or "default", "")
+    return " ".join(part for part in (base, str(module_extra or "").strip()) if part)
+
+
+def render_tool_params(
+    config: Mapping[str, Any],
+    tool: str,
+    section: str | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    module: str | None = None,
+    drop_keys: tuple[str, ...] = (),
+) -> str:
+    profile = tool_profile(config, tool)
+    params: Mapping[str, Any] = profile.get("params") if isinstance(profile.get("params"), Mapping) else {}
+    if section:
+        if isinstance(params.get(section), Mapping):
+            params = params.get(section) or {}
+        elif section == "align":
+            params = {
+                key: value
+                for key, value in params.items()
+                if key not in {"align", "index", "sort", "filter", "collate"}
+            }
+        else:
+            params = {}
+    merged = dict(params)
+    if module:
+        mod_cfg = (config.get("modules") or {}).get(module)
+        module_params: Mapping[str, Any] = (
+            (mod_cfg.get("params") or {})
+            if isinstance(mod_cfg, Mapping) and isinstance(mod_cfg.get("params"), Mapping)
+            else {}
+        )
+        if section and isinstance(module_params.get(section), Mapping):
+            module_params = module_params.get(section) or {}
+        merged.update(module_params)
+    if overrides:
+        merged.update({k: v for k, v in overrides.items() if v is not None})
+    for key in drop_keys:
+        merged.pop(key, None)
+    if tool == "samtools" and section == "sort":
+        return render_samtools_sort(merged)
+    renderer = RENDERERS.get(tool, render_generic_params)
+    return renderer(merged)
+
+
+def alignment_module_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    aln = (config.get("modules") or {}).get("alignment") or {}
+    return aln if isinstance(aln, dict) else {}
+
+
+def effective_trimming_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Return `modules.trimming`, falling back cleanly to legacy `modules.alignment.trim_short_reads`."""
+    modules = config.get("modules") or {}
+    if isinstance(modules.get("trimming"), Mapping):
+        trim_cfg = dict(modules["trimming"])
+        adapters = dict(trim_cfg.get("adapters") or {}) if isinstance(trim_cfg.get("adapters"), Mapping) else {}
+        if str(adapters.get("mode", "")).strip().lower() == "explicit":
+            adapters["mode"] = "sequences"
+        trim_cfg.setdefault("enabled", True)
+        trim_cfg.setdefault("tool", "fastp")
+        if adapters:
+            trim_cfg["adapters"] = adapters
+        return trim_cfg
+
+    aln = alignment_module_config(config)
+    adapters = dict(aln.get("adapters") or {}) if isinstance(aln.get("adapters"), Mapping) else {"mode": "auto"}
+    if str(adapters.get("mode", "")).strip().lower() == "explicit":
+        adapters["mode"] = "sequences"
+    return {
+        "enabled": bool(aln.get("trim_short_reads", True)),
+        "tool": "fastp",
+        "adapters": adapters,
+    }
+
+
+def trimming_enabled(config: Mapping[str, Any]) -> bool:
+    return bool(effective_trimming_config(config).get("enabled", True))
+
+
+def trimming_tool(config: Mapping[str, Any]) -> str:
+    return str(effective_trimming_config(config).get("tool") or "fastp").strip().lower()
+
+
+def alignment_trim_enabled(config: Mapping[str, Any]) -> bool:
+    """Backward-compatible alias for `trimming_enabled(config)`."""
+    return trimming_enabled(config)
+
+
+def alignment_splice_guide_enabled(config: Mapping[str, Any]) -> bool:
+    return bool(alignment_module_config(config).get("use_splice_guide", True))
+
+
+def trimming_adapter_params(
+    config: Mapping[str, Any],
+    tool: str,
+    layout_or_paired: str | bool,
+) -> dict[str, Any]:
+    """Render the run-owned adapter policy into tool-specific parameters."""
+    layout = (
+        ("paired" if layout_or_paired else "single")
+        if isinstance(layout_or_paired, bool)
+        else str(layout_or_paired)
+    )
+    paired = layout == "paired"
+    trimming = effective_trimming_config(config)
+    adapters = trimming.get("adapters") if isinstance(trimming.get("adapters"), Mapping) else {}
+    mode = str(adapters.get("mode", "auto") or "auto").strip().lower()
+    if mode == "explicit":
+        mode = "sequences"
+
+    if mode == "none":
+        return {"disable_adapter_trimming": True} if tool == "fastp" else {}
+    if mode == "auto":
+        return {"detect_adapter_for_pe": True} if tool == "fastp" and paired else {}
+    if mode != "sequences":
+        return {}
+
+    read1 = adapters.get("read1")
+    read2 = adapters.get("read2")
+    if tool == "fastp":
+        return {
+            "adapter_sequence": read1 if read1 not in (None, "") else None,
+            "adapter_sequence_r2": (read2 if paired and read2 not in (None, "") else None),
+        }
+    if tool == "cutadapt":
+        return {
+            "adapter_r1": read1 if read1 not in (None, "") else None,
+            "adapter_r2": (read2 if paired and read2 not in (None, "") else None),
+        }
+    return {}
+
+
+def render_fastp_args(config: Mapping[str, Any], is_paired: bool) -> str:
+    layout = "paired" if is_paired else "single"
+    rendered = render_tool_params(
+        config,
+        "fastp",
+        overrides=trimming_adapter_params(config, "fastp", layout),
+        module="trimming",
+        drop_keys=(() if is_paired else ("detect_adapter_for_pe", "adapter_sequence_r2")),
+    )
+    extra = module_tool_extra(config, "trimming", "fastp")
+    return " ".join(part for part in (rendered, extra) if part)
+
+
+def samtools_sort_mem(config: Mapping[str, Any]) -> str:
+    prof = tool_profile(config, "samtools")
+    params = prof.get("params") if isinstance(prof.get("params"), Mapping) else {}
+    sort_sec = params.get("sort") if isinstance(params.get("sort"), Mapping) else {}
+    mem = sort_sec.get("memory_per_thread") or params.get("sort_mem_per_thread") or "2G"
+    return str(mem).strip()
+
+
+def stringtie_binary(config: Mapping[str, Any]) -> str:
     custom = str(tool_profile(config, "stringtie").get("binary") or "").strip()
     return custom if custom else "stringtie"
 
@@ -42,7 +362,7 @@ def stringtie_strand_flag(strandedness: str) -> str:
 
 
 def render_stringtie_assembly_args(
-    config: dict[str, Any], kind: str, strandedness: str
+    config: Mapping[str, Any], kind: str, strandedness: str
 ) -> str:
     """Render StringTie CLI flags for `kind` in {'short', 'long', 'mixed'}."""
     prof = tool_profile(config, "stringtie")
@@ -85,143 +405,113 @@ def render_stringtie_assembly_args(
     return " ".join(args)
 
 
-def salmon_libtype_arg(config: dict[str, Any], sample_row: dict[str, str]) -> str:
-    """Resolve `-l <LIBTYPE>` for Salmon."""
+def salmon_libtype_arg(config: Mapping[str, Any], sample_row: dict[str, str]) -> str:
+    """Resolve `-l <LIBTYPE>` for Salmon (`A` / `auto` asks Salmon to infer orientation)."""
     prof = tool_profile(config, "salmon")
     params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
-    configured = str(params.get("library_type", "auto") or "auto").strip()
-    if configured.lower() != "auto":
-        return configured
-    # Always pass A when paired/single layout isn't known upfront on BAMs;
-    # for explicit FASTQ runs we can map reverse/forward/unstranded cleanly, while A works for both.
-    return "A"
+    configured = str(params.get("library_type", "A") or "A").strip()
+    if configured.lower() in {"auto", "a"}:
+        return "A"
+    return configured
 
 
-def render_salmon_quant_flags(config: dict[str, Any], is_genome_bam: bool) -> str:
+def render_salmon_quant_flags(config: Mapping[str, Any], is_genome_bam: bool) -> str:
     prof = tool_profile(config, "salmon")
-    params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
+    params = dict(prof.get("params") if isinstance(prof.get("params"), dict) else {})
+    params.pop("library_type", None)
+    params.setdefault("seq_bias", True)
+    params.setdefault("gc_bias", True)
+    params.setdefault("pos_bias", True)
+    params.setdefault("use_em", False)
+
     flags: list[str] = ["--quiet"]
-    if bool(params.get("seq_bias", True)):
-        flags.append("--seqBias")
-    if bool(params.get("gc_bias", True)):
-        flags.append("--gcBias")
-    if bool(params.get("pos_bias", True)):
-        flags.append("--posBias")
-    if bool(params.get("use_em", False)):
-        flags.append("--useEM")
-    extra = tool_extra(config, "salmon", section="quant")
+    rendered = render_salmon(params)
+    if rendered:
+        flags.append(rendered)
+    extra = module_tool_extra(config, "quantification", "salmon", section="quant")
     if extra:
         flags.append(extra)
     return " ".join(flags)
 
 
-def alignment_module_config(config: dict[str, Any]) -> dict[str, Any]:
-    aln = (config.get("modules") or {}).get("alignment") or {}
-    return aln if isinstance(aln, dict) else {}
-
-
-def alignment_trim_enabled(config: dict[str, Any]) -> bool:
-    return bool(alignment_module_config(config).get("trim_short_reads", True))
-
-
-def alignment_splice_guide_enabled(config: dict[str, Any]) -> bool:
-    return bool(alignment_module_config(config).get("use_splice_guide", True))
-
-
-def render_fastp_args(config: dict[str, Any], is_paired: bool) -> str:
-    prof = tool_profile(config, "fastp")
-    params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
-    adapters = alignment_module_config(config).get("adapters")
-    adapters = adapters if isinstance(adapters, dict) else {}
-
-    args: list[str] = []
-    if params.get("qualified_quality_phred") is not None:
-        args.extend(["--qualified_quality_phred", str(params["qualified_quality_phred"])])
-    if params.get("length_required") is not None:
-        args.extend(["--length_required", str(params["length_required"])])
-    if params.get("unqualified_percent_limit") is not None:
-        args.extend(["--unqualified_percent_limit", str(params["unqualified_percent_limit"])])
-    if bool(params.get("cut_front", False)):
-        args.append("--cut_front")
-    if bool(params.get("cut_tail", False)):
-        args.append("--cut_tail")
-    if bool(params.get("cut_right", False)):
-        args.append("--cut_right")
-
-    mode = str(adapters.get("mode", "auto") or "auto").strip().lower()
-    a_r1 = str(adapters.get("read1", "") or "").strip()
-    a_r2 = str(adapters.get("read2", "") or "").strip()
-    if mode == "none":
-        args.append("--disable_adapter_trimming")
-    elif mode == "explicit":
-        if a_r1:
-            args.extend(["--adapter_sequence", a_r1])
-        if is_paired and a_r2:
-            args.extend(["--adapter_sequence_r2", a_r2])
-    else:
-        if is_paired:
-            args.append("--detect_adapter_for_pe")
-
-    extra = tool_extra(config, "fastp")
-    if extra:
-        args.append(extra)
-    return " ".join(args)
-
-
-def configured_star_sa_nbases(config: dict[str, Any]) -> str:
+def configured_star_sa_nbases(config: Mapping[str, Any]) -> str:
     prof = tool_profile(config, "star")
-    idx_p = ((prof.get("params") or {}).get("index") or {}) if isinstance(prof.get("params"), dict) else {}
-    raw = idx_p.get("genomeSAindexNbases")
+    idx_p = (
+        ((prof.get("params") or {}).get("index") or {})
+        if isinstance(prof.get("params"), Mapping)
+        else {}
+    )
+    mod_p = (
+        ((alignment_module_config(config).get("params") or {}).get("index") or {})
+        if isinstance(alignment_module_config(config).get("params"), Mapping)
+        else {}
+    )
+    raw = mod_p.get("genomeSAindexNbases", idx_p.get("genomeSAindexNbases"))
     if raw is None or str(raw).strip() == "":
         return ""
     return str(int(raw))
 
 
-def render_star_index_args(config: dict[str, Any], has_gtf: bool = True) -> str:
-    prof = tool_profile(config, "star")
-    idx_p = ((prof.get("params") or {}).get("index") or {}) if isinstance(prof.get("params"), dict) else {}
-    args: list[str] = []
-    if has_gtf and idx_p.get("sjdbOverhang") is not None and str(idx_p.get("sjdbOverhang")).strip() != "":
-        args.extend(["--sjdbOverhang", str(int(idx_p["sjdbOverhang"]))])
-    extra = tool_extra(config, "star", section="index")
-    if extra:
-        args.append(extra)
-    return " ".join(args)
+def render_star_index_args(config: Mapping[str, Any], has_gtf: bool = True) -> str:
+    drop = ("genomeSAindexNbases",) if has_gtf else ("genomeSAindexNbases", "sjdbOverhang")
+    rendered = render_tool_params(
+        config,
+        "star",
+        section="index",
+        module="alignment",
+        drop_keys=drop,
+    )
+    extra = module_tool_extra(config, "alignment", "star", section="index")
+    return " ".join(part for part in (rendered, extra) if part)
 
 
-def render_star_align_args(config: dict[str, Any], is_gzipped: bool) -> str:
-    prof = tool_profile(config, "star")
-    aln_p = ((prof.get("params") or {}).get("align") or {}) if isinstance(prof.get("params"), dict) else {}
-    args: list[str] = ["--outSAMtype", "BAM", "SortedByCoordinate"]
-    if is_gzipped:
-        args.extend(["--readFilesCommand", "'gzip -dc'"])
-    for key, default in (
-        ("outFilterMultimapNmax", 20),
-        ("outFilterMismatchNoverReadLmax", 0.04),
-        ("alignSJoverhangMin", 8),
-        ("alignSJDBoverhangMin", 1),
-        ("alignEndsType", "Local"),
-    ):
-        val = aln_p.get(key, default)
-        if val is not None and str(val).strip() != "":
-            args.extend([f"--{key}", str(val).strip()])
+def render_star_alignment(
+    config: Mapping[str, Any], compressed_inputs: bool = True
+) -> str:
+    """Render STAR alignment flags combining `tools/star.yaml` with `modules.alignment.params`."""
+    defaults: dict[str, Any] = {
+        "readFilesCommand": "zcat",
+        "outSAMtype": "BAM SortedByCoordinate",
+        "outFilterMultimapNmax": 20,
+        "outFilterMismatchNoverReadLmax": 0.04,
+        "alignSJoverhangMin": 8,
+        "alignSJDBoverhangMin": 1,
+        "alignEndsType": "Local",
+        "outSAMattributes": "NH HI AS NM MD",
+        "outSAMstrandField": "intronMotif",
+    }
+    profile_params = tool_profile(config, "star").get("params") or {}
+    if isinstance(profile_params, Mapping) and isinstance(profile_params.get("align"), Mapping):
+        params = {**defaults, **dict(profile_params.get("align") or {})}
+    elif isinstance(profile_params, Mapping):
+        params = {
+            **defaults,
+            **{k: v for k, v in profile_params.items() if k not in {"align", "index"}},
+        }
+    else:
+        params = dict(defaults)
 
-    attrs = str(aln_p.get("outSAMattributes", "NH HI AS NM MD") or "").strip()
-    if attrs:
-        args.append("--outSAMattributes")
-        args.extend(attrs.split())
+    mod_params = alignment_module_config(config).get("params") or {}
+    if isinstance(mod_params, Mapping):
+        if isinstance(mod_params.get("align"), Mapping):
+            params.update(mod_params.get("align") or {})
+        else:
+            params.update({k: v for k, v in mod_params.items() if k not in {"align", "index"}})
 
-    strand_field = str(aln_p.get("outSAMstrandField", "intronMotif") or "").strip()
-    if strand_field and strand_field.lower() != "none":
-        args.extend(["--outSAMstrandField", strand_field])
-
-    extra = tool_extra(config, "star", section="align")
-    if extra:
-        args.append(extra)
-    return " ".join(args)
+    if not compressed_inputs:
+        params.pop("readFilesCommand", None)
+    if str(params.get("outSAMstrandField", "") or "").strip().lower() == "none":
+        params.pop("outSAMstrandField", None)
+    return render_star(params)
 
 
-def effective_minimap2_preset(config: dict[str, Any], sample_row: dict[str, str]) -> str:
+def render_star_align_args(config: Mapping[str, Any], is_gzipped: bool) -> str:
+    rendered = render_star_alignment(config, compressed_inputs=is_gzipped)
+    extra = module_tool_extra(config, "alignment", "star", section="align")
+    return " ".join(part for part in (rendered, extra) if part)
+
+
+def effective_minimap2_preset(config: Mapping[str, Any], sample_row: dict[str, str]) -> str:
     row_p = str(sample_row.get("long_read_preset", "") or "").strip().lower()
     if row_p and row_p != "auto":
         return row_p
@@ -238,20 +528,20 @@ def minimap2_preset_slug(preset: str) -> str:
     return preset.strip().lower().replace(":", "_")
 
 
-def render_minimap2_index_args(config: dict[str, Any], preset_slug: str) -> str:
+def render_minimap2_index_args(config: Mapping[str, Any], preset_slug: str) -> str:
     if preset_slug == "ont_drna":
         args = ["-x", "splice", "-k14"]
     elif preset_slug == "splice_hq":
         args = ["-x", "splice:hq"]
     else:
         args = ["-x", "splice"]
-    extra = tool_extra(config, "minimap2", section="index")
+    extra = module_tool_extra(config, "alignment", "minimap2", section="index")
     if extra:
         args.append(extra)
     return " ".join(args)
 
 
-def render_minimap2_align_args(config: dict[str, Any], sample_row: dict[str, str]) -> str:
+def render_minimap2_align_args(config: Mapping[str, Any], sample_row: dict[str, str]) -> str:
     preset = effective_minimap2_preset(config, sample_row)
     strand = sample_row.get("strandedness", "auto")
     prof = tool_profile(config, "minimap2")
@@ -277,34 +567,34 @@ def render_minimap2_align_args(config: dict[str, Any], sample_row: dict[str, str
     if alignment_splice_guide_enabled(config) and params.get("junc_bonus") is not None:
         args.extend(["--junc-bonus", str(int(params["junc_bonus"]))])
 
-    extra = tool_extra(config, "minimap2", section="align")
+    extra = module_tool_extra(config, "alignment", "minimap2", section="align")
     if extra:
         args.append(extra)
     return " ".join(args)
 
 
-def cds_calling_module_config(config: dict[str, Any]) -> dict[str, Any]:
+def cds_calling_module_config(config: Mapping[str, Any]) -> dict[str, Any]:
     cds_cfg = (config.get("modules") or {}).get("cds_calling")
     return cds_cfg if isinstance(cds_cfg, dict) else {}
 
 
-def cds_calling_enabled(config: dict[str, Any]) -> bool:
+def cds_calling_enabled(config: Mapping[str, Any]) -> bool:
     cds_cfg = cds_calling_module_config(config)
     return bool(cds_cfg.get("enabled", True))
 
 
-def cds_calling_engine(config: dict[str, Any]) -> str:
+def cds_calling_engine(config: Mapping[str, Any]) -> str:
     if not cds_calling_enabled(config):
         return "native"
     return str(cds_calling_module_config(config).get("engine", "native") or "native").strip().lower()
 
 
-def orfanage_binary(config: dict[str, Any]) -> str:
+def orfanage_binary(config: Mapping[str, Any]) -> str:
     custom = str(tool_profile(config, "orfanage").get("binary") or "").strip()
     return custom if custom else "orfanage"
 
 
-def render_orfanage_args(config: dict[str, Any]) -> str:
+def render_orfanage_args(config: Mapping[str, Any]) -> str:
     """Render `--option` flags for `orfanage` (all double-dash flags before positional templates)."""
     cds_cfg = cds_calling_module_config(config)
     prof = tool_profile(config, "orfanage")
@@ -328,17 +618,17 @@ def render_orfanage_args(config: dict[str, Any]) -> str:
     return " ".join(args)
 
 
-def td2_longorfs_binary(config: dict[str, Any]) -> str:
+def td2_longorfs_binary(config: Mapping[str, Any]) -> str:
     custom = str(tool_profile(config, "td2").get("longorfs_binary") or "").strip()
     return custom if custom else "TD2.LongOrfs"
 
 
-def td2_predict_binary(config: dict[str, Any]) -> str:
+def td2_predict_binary(config: Mapping[str, Any]) -> str:
     custom = str(tool_profile(config, "td2").get("predict_binary") or "").strip()
     return custom if custom else "TD2.Predict"
 
 
-def render_td2_longorfs_args(config: dict[str, Any]) -> str:
+def render_td2_longorfs_args(config: Mapping[str, Any]) -> str:
     cds_cfg = cds_calling_module_config(config)
     prof = tool_profile(config, "td2")
     params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
@@ -355,7 +645,7 @@ def render_td2_longorfs_args(config: dict[str, Any]) -> str:
     return " ".join(args)
 
 
-def render_td2_predict_args(config: dict[str, Any]) -> str:
+def render_td2_predict_args(config: Mapping[str, Any]) -> str:
     cds_cfg = cds_calling_module_config(config)
     prof = tool_profile(config, "td2")
     params = prof.get("params") if isinstance(prof.get("params"), dict) else {}

@@ -211,6 +211,11 @@ def module_enabled(config: dict[str, Any], name: str) -> bool:
     return bool(module_config(config, name).get("enabled", False))
 
 
+def module_tool(config: dict[str, Any], name: str, default: str = "") -> str:
+    """Return the tool selected by a named module."""
+    return str(module_config(config, name).get("tool") or default)
+
+
 def get_results_dir(config: dict[str, Any]) -> str:
     results_dir = config.get("results_dir")
     if not results_dir:

@@ -42,11 +42,7 @@ rule prepare_coord_bam:
     conda:
         workflow_file("envs/samtools.yaml")
     params:
-        sort_mem=lambda wc: str(
-            (tool_profile(config, "samtools").get("params") or {}).get(
-                "sort_mem_per_thread", "2G"
-            )
-        ),
+        sort_mem=lambda wc: samtools_sort_mem(config),
         extra=lambda wc: tool_extra(config, "samtools", section="sort")
     shell:
         """

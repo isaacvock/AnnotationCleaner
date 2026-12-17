@@ -1,18 +1,22 @@
 # Multi-sample short-read RNA-seq sample manifest for AnnotationCleaner.
-# Each sample row may provide EITHER a pre-aligned `bam` (used as-is) OR raw `fastq_1`
-# (+ optional `fastq_2` for paired-end), and a single run can freely mix BAM and FASTQ rows.
+# Each unit row may provide a pre-aligned `bam` (taken as-is), local `fastq_1` (+ optional `fastq_2`),
+# or an NCBI `sra_id` (+ `sra_layout`), and a single run can freely mix BAM, FASTQ, and SRA inputs.
+# Multiple lanes or SRA runs for one biological sample share `sample_id` with distinct `unit_id` values.
 # Columns:
-#   sample_id     Unique sample identifier
+#   sample_id     Biological sample identifier
+#   unit_id       Sequencing lane / run unit identifier (e.g. L001; optional if 1 row per sample_id)
 #   condition     Biological condition / treatment group
 #   assay_role    short_rna | long_rna | end_5p | end_3p
 #   pair_group    Optional biological replicate tag pairing short_rna + long_rna for StringTie --mix
-#   bam           Path to genome-aligned BAM (leave blank if aligning from fastq_1/fastq_2)
-#   fastq_1       Path to R1 FASTQ or single-end/long-read FASTQ (aligned automatically when bam is blank)
+#   bam           Path to genome-aligned BAM (leave blank if aligning from FASTQ or SRA)
+#   fastq_1       Path to R1 FASTQ or single-end/long-read FASTQ (leave blank if using bam or sra_id)
 #   fastq_2       Optional R2 FASTQ for paired-end short reads (leave blank for single-end)
+#   sra_id        Optional SRA run accession (e.g. SRR000001) downloaded when bam and fastq_1 are blank
+#   sra_layout    single | paired (used with sra_id; defaults to single when blank)
 #   sj_tab        Optional STAR SJ.out.tab (extracted automatically if blank)
 #   strandedness  reverse | forward | unstranded | auto
-sample_id	condition	assay_role	pair_group	bam	fastq_1	fastq_2	sj_tab	strandedness
-WT_rep1	WT	short_rna	WT_1	path/to/WT_rep1.bam				reverse
-WT_rep2	WT	short_rna	WT_2		path/to/WT_rep2_R1.fastq.gz	path/to/WT_rep2_R2.fastq.gz		reverse
-KO_rep1	KO	short_rna	KO_1	path/to/KO_rep1.bam				reverse
-KO_rep2	KO	short_rna	KO_2		path/to/KO_rep2_R1.fastq.gz	path/to/KO_rep2_R2.fastq.gz		reverse
+sample_id	unit_id	condition	assay_role	pair_group	bam	fastq_1	fastq_2	sra_id	sra_layout	sj_tab	strandedness
+WT_rep1	L001	WT	short_rna	WT_1	path/to/WT_rep1.bam						reverse
+WT_rep2	L001	WT	short_rna	WT_2		path/to/WT_rep2_R1.fastq.gz	path/to/WT_rep2_R2.fastq.gz				reverse
+KO_rep1	L001	KO	short_rna	KO_1	path/to/KO_rep1.bam						reverse
+KO_rep2	L001	KO	short_rna	KO_2				SRR000001	paired		reverse

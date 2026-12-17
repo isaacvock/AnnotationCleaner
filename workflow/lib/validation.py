@@ -3,13 +3,32 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from refs import resolve_ref_path
+from params import (
+    MULTI_STAGE_TOOL_SECTIONS,
+    effective_trimming_config,
+    trimming_enabled,
+    trimming_tool,
+)
+from refs import configured_index, resolve_ref_path
 from samples import (
+    SHORT_ALIGN_ROLES,
+    has_sra_samples,
     long_align_samples,
     long_rna_samples,
     plan_stringtie_units,
+    row_has_fastq,
+    row_has_sra,
+    row_is_paired,
+    sample_has_bam,
+    sample_has_quant_reads,
+    sample_ids,
+    sample_layout,
+    sample_metadata,
+    sample_needs_alignment,
     short_align_samples,
     short_rna_samples,
+    unit_key,
+    units_by_sample,
 )
 
 ALLOWED_ROUTES = {"prune_reference", "augment_reference"}
@@ -29,8 +48,14 @@ ALLOWED_SHORT_ALIGNERS = {"star"}
 ALLOWED_LONG_ALIGNERS = {"minimap2"}
 ALLOWED_LR_PRESETS = {"auto", "splice", "splice:hq", "ont_drna"}
 ALLOWED_LR_CHEMISTRIES = {"auto", "ont_drna", "isoseq", "ont_cdna"}
-ALLOWED_ADAPTER_MODES = {"auto", "explicit", "none"}
+ALLOWED_TRIMMING_TOOLS = {"fastp", "cutadapt"}
+ALLOWED_ADAPTER_MODES = {"auto", "sequences", "explicit", "none"}
 ALLOWED_CDS_ENGINES = {"native", "orfanage", "td2", "orfanage_then_td2"}
+
+ADAPTER_TOOL_KEYS = {
+    "fastp": {"detect_adapter_for_pe", "adapter_sequence", "adapter_sequence_r2"},
+    "cutadapt": {"adapter_r1", "adapter_r2", "front_r1", "front_r2"},
+}
 
 
 def _mod(config: dict[str, Any], name: str) -> dict[str, Any]:
@@ -44,11 +69,24 @@ def _enabled(config: dict[str, Any], name: str) -> bool:
 
 def required_tools(config: dict[str, Any], samples: list[dict[str, str]]) -> list[str]:
     tools = {"samtools"}
-    aln_cfg = _mod(config, "alignment")
+    if has_sra_samples(samples):
+        tools.add("sra_tools")
     if short_align_samples(samples):
         tools.add("star")
-        if bool(aln_cfg.get("trim_short_reads", True)):
-            tools.add("fastp")
+        if trimming_enabled(config):
+            t_tool = trimming_tool(config)
+            if t_tool:
+                tools.add(t_tool)
+    elif (
+        _enabled(config, "quantification")
+        and str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
+        in {"salmon_fastq", "kallisto"}
+        and trimming_enabled(config)
+        and any(sample_needs_alignment(r) for r in short_rna_samples(samples))
+    ):
+        t_tool = trimming_tool(config)
+        if t_tool:
+            tools.add(t_tool)
     if long_align_samples(samples):
         tools.add("minimap2")
     if _enabled(config, "assembly") or config.get("route") == "augment_reference":
@@ -67,6 +105,106 @@ def required_tools(config: dict[str, Any], samples: list[dict[str, str]]) -> lis
         if cds_eng in {"td2", "orfanage_then_td2"}:
             tools.add("td2")
     return sorted(tools)
+
+
+def _validate_tool_extras(config: dict[str, Any], errors: list[str]) -> None:
+    active_tools = config.get("tools") or {}
+    for tool_name, profile in sorted(active_tools.items()):
+        if tool_name not in MULTI_STAGE_TOOL_SECTIONS or not isinstance(profile, dict):
+            continue
+        allowed = MULTI_STAGE_TOOL_SECTIONS[tool_name]
+        extra = profile.get("extra")
+        if extra in (None, ""):
+            continue
+        if not isinstance(extra, dict):
+            if str(extra).strip():
+                errors.append(
+                    f"tools/{tool_name}.yaml extra must be a stage mapping "
+                    f"({', '.join(sorted(allowed))}), not a nonempty scalar"
+                )
+            continue
+        unknown = sorted(set(extra).difference(allowed))
+        if unknown:
+            errors.append(
+                f"tools/{tool_name}.yaml extra has unknown stage(s): "
+                + ", ".join(unknown)
+                + f" (allowed: {', '.join(sorted(allowed))})"
+            )
+
+
+def _validate_trimming_and_adapters(
+    config: dict[str, Any],
+    samples: list[dict[str, str]],
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    has_explicit_trimming = isinstance((config.get("modules") or {}).get("trimming"), dict)
+    trimming = effective_trimming_config(config)
+    if not bool(trimming.get("enabled", True)):
+        return
+
+    short_fq_units = [
+        r
+        for r in samples
+        if sample_needs_alignment(r) and r.get("assay_role") in SHORT_ALIGN_ROLES
+    ]
+    if not short_fq_units and not has_explicit_trimming:
+        return
+
+    tool = str(trimming.get("tool") or "").strip().lower()
+    if tool not in ALLOWED_TRIMMING_TOOLS:
+        errors.append(
+            f"Unsupported modules.trimming.tool: '{tool}' (expected one of {sorted(ALLOWED_TRIMMING_TOOLS)})"
+        )
+        return
+
+    tool_params = (
+        ((config.get("tools") or {}).get(tool) or {}).get("params") or {}
+    )
+    if not isinstance(tool_params, dict):
+        tool_params = {}
+    mod_params = trimming.get("params") if isinstance(trimming.get("params"), dict) else {}
+    effective_params = {**tool_params, **mod_params}
+    poly_a = bool(effective_params.get("poly_a", False))
+    if poly_a and tool != "cutadapt":
+        errors.append(
+            "modules.trimming.params.poly_a is supported only when modules.trimming.tool is cutadapt"
+        )
+
+    adapters = trimming.get("adapters") if isinstance(trimming.get("adapters"), dict) else {}
+    raw_mode = str(adapters.get("mode", "auto") or "auto").strip().lower()
+    if raw_mode not in ALLOWED_ADAPTER_MODES:
+        errors.append(
+            "modules.trimming.adapters.mode must be auto, sequences, or none"
+        )
+    else:
+        mode = "sequences" if raw_mode == "explicit" else raw_mode
+        if mode == "auto" and tool != "fastp":
+            errors.append(
+                "Adapter auto-detection is supported only when modules.trimming.tool is fastp"
+            )
+        elif mode == "sequences" and short_fq_units:
+            needs_r1 = True
+            needs_r2 = any(row_is_paired(r) for r in short_fq_units)
+            if needs_r1 and not str(adapters.get("read1") or "").strip():
+                errors.append(
+                    "Adapter mode sequences requires modules.trimming.adapters.read1"
+                )
+            if needs_r2 and not str(adapters.get("read2") or "").strip():
+                errors.append(
+                    "Paired-end adapter mode sequences requires modules.trimming.adapters.read2"
+                )
+        elif mode == "none" and not poly_a and short_fq_units:
+            warnings.append(
+                "Trimming is enabled without adapter removal (adapters.mode: none)"
+            )
+
+    conflicts = sorted(ADAPTER_TOOL_KEYS.get(tool, set()).intersection(tool_params))
+    if conflicts:
+        errors.append(
+            f"Adapter settings belong in modules.trimming.adapters; remove from tools/{tool}.yaml: "
+            + ", ".join(conflicts)
+        )
 
 
 def validate_resolved_config(
@@ -99,23 +237,36 @@ def validate_resolved_config(
             errors.append(
                 f"Samples TSV is missing required column(s): {', '.join(missing_cols)}"
             )
-        if not ({"bam", "fastq_1"} & field_set):
+        if not ({"bam", "fastq_1", "sra_id"} & field_set):
             errors.append(
-                "Samples TSV must include at least one input column ('bam' and/or 'fastq_1')"
+                "Samples TSV must include at least one input column ('bam', 'fastq_1', and/or 'sra_id')"
             )
 
     if not samples:
         errors.append("Samples TSV must contain at least one sample row")
 
-    seen_ids: set[str] = set()
+    has_unit_col = sample_fields is None or ("unit_id" in set(sample_fields))
+    seen_units: set[str] = set()
+    seen_ids_without_unit_col: set[str] = set()
+
     for idx, row in enumerate(samples, 1):
         sid = row.get("sample_id", "").strip()
         if not sid:
             errors.append(f"Row {idx} in samples TSV has an empty sample_id")
             continue
-        if sid in seen_ids:
-            errors.append(f"Duplicate sample_id '{sid}' in samples TSV")
-        seen_ids.add(sid)
+
+        ukey = unit_key(row)
+        if not has_unit_col:
+            if sid in seen_ids_without_unit_col:
+                errors.append(
+                    f"Duplicate sample_id '{sid}' in samples TSV (add a 'unit_id' column to group multi-lane/multi-run units)"
+                )
+            seen_ids_without_unit_col.add(sid)
+        elif ukey in seen_units:
+            errors.append(
+                f"Duplicate sample/unit combination '{ukey}' in samples TSV"
+            )
+        seen_units.add(ukey)
 
         if not row.get("condition", "").strip():
             errors.append(f"Sample '{sid}' must specify a non-empty condition")
@@ -137,15 +288,30 @@ def validate_resolved_config(
         bam_p = row.get("resolved_bam", "")
         fq1_p = row.get("resolved_fastq_1", "")
         fq2_p = row.get("resolved_fastq_2", "")
-        if not bam_p and not fq1_p:
+        sra = row.get("sra_id", "").strip()
+        raw_sra_layout = row.get("raw_sra_layout", "").strip()
+        sra_layout = row.get("sra_layout", "").strip()
+        raw_layout = row.get("raw_layout", "").strip()
+        bam_layout = row.get("layout", "").strip()
+
+        if raw_sra_layout and sra_layout not in {"single", "paired"}:
             errors.append(
-                f"Sample '{sid}' must provide either a 'bam' path or a 'fastq_1' path"
+                f"Sample '{sid}' has invalid sra_layout '{raw_sra_layout}' (expected single or paired)"
+            )
+        if raw_layout and bam_layout not in {"single", "paired"}:
+            errors.append(
+                f"Sample '{sid}' has invalid layout '{raw_layout}' (expected single or paired)"
+            )
+
+        if not bam_p and not fq1_p and not sra:
+            errors.append(
+                f"Sample '{sid}' must provide a 'bam' path, a 'fastq_1' path, or an 'sra_id'"
             )
         if bam_p and not Path(bam_p).exists():
             warnings.append(
                 f"BAM path for sample '{sid}' does not exist yet: {row.get('bam')}"
             )
-        if not bam_p and fq1_p:
+        if row_has_fastq(row):
             if not Path(fq1_p).exists():
                 warnings.append(
                     f"FASTQ R1 path for sample '{sid}' does not exist yet: {row.get('fastq_1')}"
@@ -159,6 +325,11 @@ def validate_resolved_config(
                     warnings.append(
                         f"FASTQ R2 path for sample '{sid}' does not exist yet: {row.get('fastq_2')}"
                     )
+        elif row_has_sra(row):
+            if role == "long_rna" and sra_layout == "paired":
+                errors.append(
+                    f"Long-read SRA sample '{sid}' ('long_rna') cannot use sra_layout='paired'"
+                )
 
         lr_preset = row.get("long_read_preset", "").strip().lower()
         if lr_preset and lr_preset not in ALLOWED_LR_PRESETS:
@@ -166,6 +337,28 @@ def validate_resolved_config(
                 f"Sample '{sid}' has invalid long_read_preset '{row.get('long_read_preset')}' "
                 f"(expected one of {sorted(ALLOWED_LR_PRESETS)})"
             )
+
+    # Validate multi-unit consistency per sample_id
+    by_sample = units_by_sample(samples)
+    for sid in sample_ids(samples):
+        u_rows = by_sample[sid]
+        if len(u_rows) > 1:
+            for meta_key in ("condition", "assay_role", "strandedness", "pair_group"):
+                try:
+                    sample_metadata(samples, sid, meta_key)
+                except ValueError as exc:
+                    errors.append(str(exc))
+            has_bams = [sample_has_bam(r) for r in u_rows]
+            if any(has_bams):
+                errors.append(
+                    f"Multi-unit sample '{sid}' cannot supply pre-aligned 'bam' rows across multiple units; "
+                    "use one BAM row per sample_id or align multi-unit FASTQ/SRA inputs"
+                )
+            else:
+                try:
+                    sample_layout(samples, sid)
+                except ValueError as exc:
+                    errors.append(str(exc))
 
     sr_rows = short_rna_samples(samples)
     lr_rows = long_rna_samples(samples)
@@ -184,9 +377,9 @@ def validate_resolved_config(
             )
         elif q_eng in {"salmon_fastq", "kallisto"}:
             for sr in sr_rows:
-                if not sr.get("resolved_fastq_1"):
+                if not sample_has_quant_reads(samples, sr["sample_id"]):
                     errors.append(
-                        f"short_rna sample '{sr['sample_id']}' requires fastq_1 when quantification.engine is '{q_eng}'"
+                        f"short_rna sample '{sr['sample_id']}' requires fastq_1 or sra_id when quantification.engine is '{q_eng}'"
                     )
 
     if route == "prune_reference" and not _enabled(config, "pruning"):
@@ -230,7 +423,7 @@ def validate_resolved_config(
                     f"assembly.merger.engine must be one of {sorted(ALLOWED_MERGER_ENGINES)}, got '{m_eng}'"
                 )
 
-    # Alignment module checks when any sample supplies FASTQ without BAM
+    # Alignment, trimming/adapters, and multi-stage tool extra checks
     aln_cfg = _mod(config, "alignment")
     if aln_cfg:
         s_aln = str(aln_cfg.get("short_aligner", "star")).lower()
@@ -248,13 +441,9 @@ def validate_resolved_config(
             errors.append(
                 f"alignment.long_read_preset must be one of {sorted(ALLOWED_LR_PRESETS)}, got '{lr_p}'"
             )
-        adapters = aln_cfg.get("adapters")
-        if isinstance(adapters, dict):
-            amode = str(adapters.get("mode", "auto")).lower()
-            if amode not in ALLOWED_ADAPTER_MODES:
-                errors.append(
-                    f"alignment.adapters.mode must be one of {sorted(ALLOWED_ADAPTER_MODES)}, got '{amode}'"
-                )
+
+    _validate_tool_extras(config, errors)
+    _validate_trimming_and_adapters(config, samples, errors, warnings)
 
     # End-calling & CDS-calling module checks
     end_cfg = _mod(config, "end_calling")
@@ -291,17 +480,20 @@ def validate_resolved_config(
             warnings.append(
                 f"Optional catalog_gtf path does not exist yet: {ref['catalog_gtf']}"
             )
-    if ref.get("star_index"):
-        si_p = resolve_ref_path(config, str(ref["star_index"]))
-        if si_p is not None and not si_p.exists():
+
+    # Note: following SnakeVerse convention, reference.indexes.{star,minimap2} may either point
+    # to an existing pre-built index OR a destination path where the workflow should build it.
+    if ref.get("star_index") and not (ref.get("indexes") or {}).get("star"):
+        si_p = configured_index(config, "star")
+        if si_p and not Path(si_p).exists():
             warnings.append(
-                f"Configured star_index directory does not exist yet: {ref['star_index']}"
+                f"Configured star_index directory does not exist yet (will be built if needed): {ref['star_index']}"
             )
-    if ref.get("minimap2_index"):
-        mi_p = resolve_ref_path(config, str(ref["minimap2_index"]))
-        if mi_p is not None and not mi_p.exists():
+    if ref.get("minimap2_index") and not (ref.get("indexes") or {}).get("minimap2"):
+        mi_p = configured_index(config, "minimap2")
+        if mi_p and not Path(mi_p).exists():
             warnings.append(
-                f"Configured minimap2_index file does not exist yet: {ref['minimap2_index']}"
+                f"Configured minimap2_index file does not exist yet (will be built if needed): {ref['minimap2_index']}"
             )
 
     # Tool profile checks
@@ -309,8 +501,9 @@ def validate_resolved_config(
     missing_tools = [t for t in required_tools(config, samples) if t not in active_tools]
     if missing_tools:
         errors.append(
-            "Missing tool configuration file(s) in config/tools/: "
-            + ", ".join(f"{t}.yaml" for t in missing_tools)
+            "Missing tool configurations: "
+            + ", ".join(missing_tools)
+            + ". Add each with: python config/bin/cleanflow.py add-tool <tool>"
         )
 
     return errors, warnings

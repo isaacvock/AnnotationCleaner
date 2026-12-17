@@ -18,20 +18,24 @@ results_dir: results/{{RUN_NAME}}
 seed: 42
 
 modules:
+  trimming:
+    enabled: true
+    # Trimming tool for short-read FASTQ/SRA inputs: fastp | cutadapt
+    tool: fastp
+    adapters:
+      # auto (fastp only) | sequences | none
+      mode: auto
+      read1:
+      read2:
+
   alignment:
-    # Automatically aligns any sample row that provides fastq_1 (and optional fastq_2) without a bam.
+    # Automatically aligns any sample row that provides fastq_1 or sra_id without a bam.
     # Samples with an existing bam path bypass alignment and are taken as-is.
     short_aligner: star
     long_aligner: minimap2
     # Long-read minimap2 preset: auto | splice (ONT cDNA) | splice:hq (PacBio Iso-Seq/Kinnex) | ont_drna
     long_read_preset: auto
     use_splice_guide: true
-    trim_short_reads: true
-    adapters:
-      # auto | explicit | none
-      mode: auto
-      read1: ""
-      read2: ""
 
   end_calling:
     enabled: false
@@ -124,9 +128,11 @@ modules:
     allow_partial_orfs: false
 
 resources:
+  sra_tools: {threads: 8, mem_mb: 8000, runtime_min: 240}
   orfanage: {threads: 8, mem_mb: 12000, runtime_min: 60}
   td2: {threads: 8, mem_mb: 16000, runtime_min: 120}
   fastp: {threads: 8, mem_mb: 8000, runtime_min: 120}
+  cutadapt: {threads: 8, mem_mb: 8000, runtime_min: 120}
   star_index: {threads: 16, mem_mb: 48000, runtime_min: 240}
   star: {threads: 16, mem_mb: 48000, runtime_min: 240}
   minimap2_index: {threads: 8, mem_mb: 24000, runtime_min: 120}

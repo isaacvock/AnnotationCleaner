@@ -1,8 +1,9 @@
 tool: samtools
-version: "1"
+version: "1.20"
 
 params:
-  sort_mem_per_thread: "1G"
+  sort:
+    memory_per_thread: 1G
 
 extra:
   sort: ""

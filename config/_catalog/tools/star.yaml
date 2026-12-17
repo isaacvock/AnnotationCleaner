@@ -1,27 +1,38 @@
-# STAR spliced short-read index and alignment settings (used when short_rna,
-# end_5p, or end_3p samples provide FASTQ inputs instead of pre-aligned BAMs).
-# AnnotationCleaner supplies threads, genomeDir, FASTA/GTF, readFilesCommand,
-# coordinate-sorted BAM output, and output prefixes automatically.
+# STAR index and alignment policy. AnnotationCleaner supplies the genome directory,
+# FASTA/GTF, reads, paired/single layout, threads, output prefix, and BAM paths.
+# STAR option names retain their original camelCase spelling.
 # Docs: https://github.com/alexdobin/STAR/blob/master/doc/STARmanual.pdf
 tool: star
-version: "1"
+version: "2.7.11b"
 
 params:
   index:
-    sjdbOverhang: 100
+    # Recommended value is read_length - 1. This affects splice-junction
+    # annotation in the index and should match the intended read length.
+    sjdbOverhang: 99
     # Leave blank to auto-scale min(14, floor(log2(genome_bp)/2 - 1)) from FASTA size.
-    genomeSAindexNbases: ""
+    genomeSAindexNbases:
   align:
+    # Decompress gzipped inputs. Change only if your FASTQs require another reader command.
+    readFilesCommand: zcat
+    # Coordinate-sorted BAM output expected by downstream rules.
+    outSAMtype: "BAM SortedByCoordinate"
+    # Maximum number of reported loci before a read is considered unmapped.
     outFilterMultimapNmax: 20
+    # Maximum mismatch fraction relative to read length.
     outFilterMismatchNoverReadLmax: 0.04
+    # Minimum overhang for unannotated splice junctions.
     alignSJoverhangMin: 8
+    # Minimum overhang for annotated splice junctions.
     alignSJDBoverhangMin: 1
-    # Local permits soft-clipping of untrimmed adapters, 5' cap-Gs, and 3' poly(A) tails.
+    # Local permits soft clipping of untrimmed adapters, 5' cap-Gs, and 3' poly(A) tails.
     alignEndsType: Local
+    # SAM tags retained for downstream QC and quantification.
     outSAMattributes: "NH HI AS NM MD"
     # Adds XS splice-strand tags required by StringTie on spliced alignments.
     outSAMstrandField: intronMotif
 
+# Appended verbatim only to the corresponding STAR mode.
 extra:
   index: ""
   align: ""
