@@ -32,6 +32,7 @@ modules:
     # Long-read minimap2 preset: auto | splice (ONT cDNA) | splice:hq (PacBio Iso-Seq/Kinnex) | ont_drna
     long_read_preset: auto
     use_splice_guide: true
+    splice_guide_source: auto
 
   end_calling:
     enabled: true

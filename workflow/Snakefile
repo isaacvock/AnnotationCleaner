@@ -101,6 +101,7 @@ resolve_config_from_mapping = annotcleaner_config.resolve_config_from_mapping
 
 from params import (
     alignment_splice_guide_enabled,
+    alignment_splice_guide_source,
     cds_calling_engine,
     configured_star_sa_nbases,
     effective_minimap2_preset,
@@ -214,10 +215,20 @@ LONG_ALIGN_IDS = [r["sample_id"] for r in LONG_ALIGN_ROWS]
 ALIGN_TRIM_SHORT = trimming_enabled(config)
 TRIMMING_TOOL = trimming_tool(config)
 ALIGN_USE_SPLICE_GUIDE = alignment_splice_guide_enabled(config)
+ALIGN_SPLICE_GUIDE_SOURCE = alignment_splice_guide_source(config)
 
 STAGE0_GTF = f"{RESULTS_DIR}/annotations/stage0_reference.gtf"
 STAGE1_GTF = f"{RESULTS_DIR}/annotations/stage1_candidate.gtf"
 STAGE2_GTF = f"{RESULTS_DIR}/annotations/final_cleaned.gtf"
+
+if not ALIGN_USE_SPLICE_GUIDE:
+    ALIGN_SPLICE_GUIDE_GTF = ""
+elif ALIGN_SPLICE_GUIDE_SOURCE == "reference_gtf":
+    ALIGN_SPLICE_GUIDE_GTF = STAGE0_GTF
+elif CATALOG_GTF:
+    ALIGN_SPLICE_GUIDE_GTF = CATALOG_GTF
+else:
+    ALIGN_SPLICE_GUIDE_GTF = STAGE0_GTF
 
 STAGE_GTF_MAP = {
     "stage0": STAGE0_GTF,

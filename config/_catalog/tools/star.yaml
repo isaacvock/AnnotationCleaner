@@ -17,6 +17,9 @@ params:
     readFilesCommand: zcat
     # Coordinate-sorted BAM output expected by downstream rules.
     outSAMtype: "BAM SortedByCoordinate"
+    # Two-pass junction discovery so reads with short overhangs splice cleanly across novel junctions.
+    # Set to None (or blank) to run single-pass alignment.
+    twopassMode: Basic
     # Maximum number of reported loci before a read is considered unmapped.
     outFilterMultimapNmax: 20
     # Maximum mismatch fraction relative to read length.

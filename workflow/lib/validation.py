@@ -47,6 +47,7 @@ ALLOWED_MERGER_ENGINES = {"native", "stringtie"}
 ALLOWED_SHORT_ALIGNERS = {"star"}
 ALLOWED_LONG_ALIGNERS = {"minimap2"}
 ALLOWED_LR_PRESETS = {"auto", "splice", "splice:hq", "ont_drna"}
+ALLOWED_SPLICE_GUIDE_SOURCES = {"auto", "catalog_gtf", "reference_gtf"}
 ALLOWED_LR_CHEMISTRIES = {"auto", "ont_drna", "isoseq", "ont_cdna"}
 ALLOWED_TRIMMING_TOOLS = {"fastp", "cutadapt"}
 ALLOWED_ADAPTER_MODES = {"auto", "sequences", "explicit", "none"}
@@ -440,6 +441,19 @@ def validate_resolved_config(
         if lr_p not in ALLOWED_LR_PRESETS:
             errors.append(
                 f"alignment.long_read_preset must be one of {sorted(ALLOWED_LR_PRESETS)}, got '{lr_p}'"
+            )
+        sg_src = str(aln_cfg.get("splice_guide_source", "auto") or "auto").strip().lower()
+        if sg_src not in ALLOWED_SPLICE_GUIDE_SOURCES:
+            errors.append(
+                f"alignment.splice_guide_source must be one of {sorted(ALLOWED_SPLICE_GUIDE_SOURCES)}, got '{sg_src}'"
+            )
+        elif (
+            sg_src == "catalog_gtf"
+            and bool(aln_cfg.get("use_splice_guide", True))
+            and not (config.get("reference") or {}).get("catalog_gtf")
+        ):
+            errors.append(
+                "alignment.splice_guide_source is 'catalog_gtf', but reference.catalog_gtf is not set"
             )
 
     _validate_tool_extras(config, errors)

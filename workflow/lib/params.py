@@ -287,6 +287,14 @@ def alignment_splice_guide_enabled(config: Mapping[str, Any]) -> bool:
     return bool(alignment_module_config(config).get("use_splice_guide", True))
 
 
+def alignment_splice_guide_source(config: Mapping[str, Any]) -> str:
+    return (
+        str(alignment_module_config(config).get("splice_guide_source", "auto") or "auto")
+        .strip()
+        .lower()
+    )
+
+
 def trimming_adapter_params(
     config: Mapping[str, Any],
     tool: str,
@@ -472,6 +480,7 @@ def render_star_alignment(
     defaults: dict[str, Any] = {
         "readFilesCommand": "zcat",
         "outSAMtype": "BAM SortedByCoordinate",
+        "twopassMode": "Basic",
         "outFilterMultimapNmax": 20,
         "outFilterMismatchNoverReadLmax": 0.04,
         "alignSJoverhangMin": 8,

@@ -36,6 +36,8 @@ modules:
     # Long-read minimap2 preset: auto | splice (ONT cDNA) | splice:hq (PacBio Iso-Seq/Kinnex) | ont_drna
     long_read_preset: auto
     use_splice_guide: true
+    # Splice-junction GTF for STAR index / minimap2 --junc-bed: auto (catalog_gtf if set, else reference.gtf) | catalog_gtf | reference_gtf
+    splice_guide_source: auto
 
   end_calling:
     enabled: false
