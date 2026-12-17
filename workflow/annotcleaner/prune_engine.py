@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import collections
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pandas as pd
+import pyfaidx
 
 from .bam_digest import SampleBamDigest
 from .gtf_graph import GeneLocus, TranscriptModel, TranscriptomeGTF
 from .intronic_eb import ExonBinSupportResult, evaluate_cohort_intronic_background
+from .structural_qc import ReferenceSpliceIndex, screen_novel_transcript_splice_artifacts
 
 
 def _is_strict_subchain_fragment(
@@ -118,6 +121,12 @@ def prune_transcriptome_against_evidence(
     min_gene_sj_for_unique_prune: int = 15,
     collapse_contained_subchains: bool = True,
     unexpressed_genes: str = "keep_canonical",
+    reference_gtf: Optional[TranscriptomeGTF] = None,
+    catalog_gtf: Optional[TranscriptomeGTF] = None,
+    fasta_path: Optional[str | Path] = None,
+    filter_novel_splice_artifacts: bool = True,
+    min_novel_intron_bp: int = 25,
+    min_short_read_sj_rescue: int = 3,
 ) -> Tuple[TranscriptomeGTF, pd.DataFrame, ExonBinSupportResult]:
     """Prune unsupported isoforms and trim pre-mRNA terminal overhangs across a multi-sample cohort."""
     if eb_result is None:
@@ -136,7 +145,8 @@ def prune_transcriptome_against_evidence(
             min_condition_replicate_frac=min_condition_replicate_frac,
         )
 
-    # Aggregate max single-sample and sum cohort unique+mm spliced reads per intron
+    # Aggregate max single-sample unique and unique+mm spliced reads per intron
+    sj_uniq_max_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
     sj_max_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
     sj_sum_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
     for dig in digests:
@@ -144,15 +154,53 @@ def prune_transcriptome_against_evidence(
             tot = u_cnt + 0.5 * m_cnt
             if st in ("+", "-"):
                 k = (chrom, js, je, st)
+                if u_cnt > sj_uniq_max_by_intron[k]:
+                    sj_uniq_max_by_intron[k] = u_cnt
                 if tot > sj_max_by_intron[k]:
                     sj_max_by_intron[k] = tot
                 sj_sum_by_intron[k] += tot
             else:
                 for s_char in ("+", "-"):
                     k = (chrom, js, je, s_char)
+                    if u_cnt > sj_uniq_max_by_intron[k]:
+                        sj_uniq_max_by_intron[k] = u_cnt
                     if tot > sj_max_by_intron[k]:
                         sj_max_by_intron[k] = tot
                     sj_sum_by_intron[k] += tot
+
+    ref_splice_idx = (
+        ReferenceSpliceIndex.build(reference_gtf, catalog_gtf)
+        if (filter_novel_splice_artifacts and (reference_gtf is not None or catalog_gtf is not None))
+        else None
+    )
+    fa_art = (
+        pyfaidx.Fasta(str(fasta_path), as_raw=True, sequence_always_upper=True)
+        if (ref_splice_idx is not None and fasta_path is not None and Path(fasta_path).exists())
+        else None
+    )
+
+    novel_artifact_by_tid: Dict[str, str] = {}
+    if ref_splice_idx is not None:
+        try:
+            for tx in gtf.iter_transcripts():
+                if tx.is_multi_exon and str(tx.extra_attrs.get("cleaner_origin", "")).startswith(
+                    "stringtie_novel"
+                ):
+                    art = screen_novel_transcript_splice_artifacts(
+                        chrom=tx.chrom,
+                        strand=tx.strand,
+                        introns=tx.introns,
+                        ref_index=ref_splice_idx,
+                        fasta=fa_art,
+                        sj_unique_by_intron=sj_uniq_max_by_intron if digests else None,
+                        min_novel_intron_bp=min_novel_intron_bp,
+                        min_short_read_sj_rescue=min_short_read_sj_rescue,
+                    )
+                    if art is not None:
+                        novel_artifact_by_tid[tx.transcript_id] = art
+        finally:
+            if fa_art is not None:
+                fa_art.close()
 
     new_genes: Dict[str, GeneLocus] = {}
     audit_rows: List[Dict[str, object]] = []
@@ -255,6 +303,21 @@ def prune_transcriptome_against_evidence(
             is_guide = protect_guides and tx.extra_attrs.get("cleaner_origin") == "guide"
             if is_guide:
                 candidates.append(tx)
+                continue
+
+            # 0. Novel splice-artifact screening (RTS, deletion micro-introns, exonic bites, unrescued non-canonical)
+            art_reason = novel_artifact_by_tid.get(tx.transcript_id)
+            if art_reason is not None:
+                audit_rows.append(
+                    {
+                        "gene_id": gid,
+                        "transcript_id": tx.transcript_id,
+                        "action": "pruned",
+                        "reason": art_reason,
+                        "trim_5p_bp": 0,
+                        "trim_3p_bp": 0,
+                    }
+                )
                 continue
 
             # 1. Splice-junction support gate
