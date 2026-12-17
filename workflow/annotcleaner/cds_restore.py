@@ -1292,6 +1292,29 @@ def call_transcriptome_cds(
     )
 
     try:
+        # Clear provisional native Stage-1 CDS projections when an external engine (ORFanage / TD2) is active
+        # so the external engine genuinely evaluates all non-exact novel isoforms rather than seeing pre-filled CDSs.
+        if eng in ("orfanage", "orfanage_then_td2") and orfanage_gtf_path is None:
+            reset_prefixes = ("projected_atg:", "frame_projected:", "ab_initio_native:")
+        elif eng == "td2" and td2_pep_path is None:
+            reset_prefixes = (
+                ("projected_atg:", "frame_projected:", "ab_initio_native:")
+                if td2_override_reference
+                else ("ab_initio_native:",)
+            )
+        else:
+            reset_prefixes = ()
+
+        if reset_prefixes:
+            for gloc in target_gtf.genes.values():
+                for tx in gloc.transcripts:
+                    orig = str(tx.extra_attrs.get("cds_origin", ""))
+                    if orig and orig.startswith(reset_prefixes):
+                        tx.cds_genomic_range = None
+                        tx.cds_initial_phase = 0
+                        tx.extra_attrs.pop("cds_origin", None)
+                        tx.extra_attrs.pop("coding_prob", None)
+
         # 1. Always propagate gene_name / gene_biotype + Tier-1 exact-chain CDS matches first
         has_coding_donors_by_gid: Dict[str, bool] = {}
         for gid, gloc in target_gtf.genes.items():

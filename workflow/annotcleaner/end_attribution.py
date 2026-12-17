@@ -118,7 +118,9 @@ def _direct_chain_count(
     if not tx.is_multi_exon or not direct_chain_links:
         return 0
     cnt = 0
-    for b in range((peak.cluster_start // 50) - 1, (peak.cluster_end // 50) + 2):
+    b_lo = max(0, (peak.cluster_start - 15) // 25)
+    b_hi = (peak.cluster_end + 15) // 25
+    for b in range(b_lo, b_hi + 1):
         cnt += direct_chain_links.get((peak.chrom, peak.strand, peak.kind, b), {}).get(
             tx.introns, 0
         )
@@ -148,7 +150,9 @@ def _direct_link_score(
             if peak.kind == "TSS"
             else (tx.introns[-1] if tx.strand == "+" else tx.introns[0])
         )
-        for b in range((peak.cluster_start // 50) - 1, (peak.cluster_end // 50) + 2):
+        b_lo = max(0, (peak.cluster_start - 15) // 25)
+        b_hi = (peak.cluster_end + 15) // 25
+        for b in range(b_lo, b_hi + 1):
             term_hits += direct_links.get((peak.chrom, peak.strand, peak.kind, b), {}).get(
                 target_intr, 0
             )

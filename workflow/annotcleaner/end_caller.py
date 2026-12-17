@@ -404,12 +404,12 @@ def extract_direct_end_links(
                 last_intr = chain_tup[-1] if rna_st == "+" else chain_tup[0]
 
                 if role == "end_5p" or (role == "long_rna" and include_long_read_5p):
-                    intron_links[(chrom, rna_st, "TSS", p5_1b // 50)][first_intr] += 1
-                    chain_links[(chrom, rna_st, "TSS", p5_1b // 50)][chain_tup] += 1
+                    intron_links[(chrom, rna_st, "TSS", p5_1b // 25)][first_intr] += 1
+                    chain_links[(chrom, rna_st, "TSS", p5_1b // 25)][chain_tup] += 1
 
                 if role == "end_3p" or (role == "long_rna" and include_long_read_3p):
-                    intron_links[(chrom, rna_st, "CPAS", p3_1b // 50)][last_intr] += 1
-                    chain_links[(chrom, rna_st, "CPAS", p3_1b // 50)][chain_tup] += 1
+                    intron_links[(chrom, rna_st, "CPAS", p3_1b // 25)][last_intr] += 1
+                    chain_links[(chrom, rna_st, "CPAS", p3_1b // 25)][chain_tup] += 1
 
                     if role == "long_rna":
                         _, polya_len = _count_softclip_end_features(read, rna_st)
@@ -851,8 +851,25 @@ def call_tss_and_cpas_peaks(
                             existing_summits.append(sc_sum)
                             extra_spliced_clusters.append(sc_tup)
 
-                # Shrink overlapping cluster bounds if a splicing-conditioned sub-cluster split a broad 1D window
-                all_cand_clusters = list(base_clusters) + extra_spliced_clusters
+                # Partition any broad 1D cluster overlapping a splicing-conditioned sub-cluster at their midpoint
+                # so adjacent isoform-specific CPAS clusters have disjoint intervals and read counts!
+                partitioned_base: List[Tuple[int, int, int, int, int, int, int]] = []
+                for bc in base_clusters:
+                    b_cs, b_ce, b_sum, b_q10, b_q90, b_tot, b_tag = bc
+                    for sc_tup in extra_spliced_clusters:
+                        sc_sum = sc_tup[2]
+                        if b_cs <= sc_sum <= b_ce and sc_sum != b_sum:
+                            mid = (sc_sum + b_sum) // 2
+                            if sc_sum < b_sum:
+                                b_cs = max(b_cs, mid + 1)
+                                b_q10 = max(b_q10, b_cs)
+                            else:
+                                b_ce = min(b_ce, mid)
+                                b_q90 = min(b_q90, b_ce)
+                    if b_ce >= b_cs:
+                        partitioned_base.append((b_cs, b_ce, b_sum, b_q10, b_q90, b_tot, b_tag))
+
+                all_cand_clusters = partitioned_base + extra_spliced_clusters
 
                 for cs1, ce1, summit, q10, q90, _, _ in all_cand_clusters:
                     gid = _assign_cluster_to_gene(chrom, strand, cs1, ce1, "CPAS")
