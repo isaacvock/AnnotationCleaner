@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Local configuration helper for AnnotationCleaner v2.
+"""Self-contained local configuration helper for AnnotationCleaner v2.
 
 Materializes, activates, adds tools to, explains, and validates editable configuration
-files from config/_catalog/.
+files from config/_catalog/. Works identically in both full git checkouts and
+Snakedeploy deployments where only config/ is present locally.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
+from collections.abc import Mapping
+from copy import deepcopy
+import csv
+import io
 from pathlib import Path
 import sys
 from typing import Any
@@ -16,6 +22,64 @@ try:
     import yaml
 except ImportError:  # pragma: no cover
     yaml = None
+
+
+STRAND_ALIASES = {
+    "reverse": "reverse",
+    "antisense": "reverse",
+    "rf": "reverse",
+    "r": "reverse",
+    "forward": "forward",
+    "sense": "forward",
+    "yes": "forward",
+    "fr": "forward",
+    "f": "forward",
+    "unstranded": "unstranded",
+    "no": "unstranded",
+    "none": "unstranded",
+    "u": "unstranded",
+    "auto": "auto",
+}
+
+SHORT_ALIGN_ROLES = {"short_rna", "end_5p", "end_3p"}
+
+MULTI_STAGE_TOOL_SECTIONS: dict[str, set[str]] = {
+    "cutadapt": {"demultiplex", "trim"},
+    "kallisto": {"index", "quant"},
+    "minimap2": {"index", "align"},
+    "samtools": {"sort", "collate", "filter"},
+    "sra_tools": {"fasterq_dump"},
+    "star": {"index", "align"},
+    "stringtie": {"short_read", "long_read", "mixed", "merge"},
+    "td2": {"longorfs", "predict"},
+}
+
+ADAPTER_TOOL_KEYS = {
+    "fastp": {"detect_adapter_for_pe", "adapter_sequence", "adapter_sequence_r2"},
+    "cutadapt": {"adapter_r1", "adapter_r2", "front_r1", "front_r2"},
+}
+
+ALLOWED_ROUTES = {"prune_reference", "augment_reference"}
+ALLOWED_ROLES = {"short_rna", "long_rna", "end_5p", "end_3p"}
+ALLOWED_STRANDS = {"reverse", "forward", "unstranded", "auto"}
+ALLOWED_QUANT_ENGINES = {"salmon_bam", "salmon_fastq", "kallisto"}
+ALLOWED_UNEXPRESSED_POLICIES = {"keep_canonical", "keep_all", "drop"}
+ALLOWED_ASSEMBLY_MODES = {
+    "auto",
+    "short_only",
+    "long_only",
+    "mixed",
+    "two_stage_lr_then_sr",
+}
+ALLOWED_MERGER_ENGINES = {"native", "stringtie"}
+ALLOWED_SHORT_ALIGNERS = {"star"}
+ALLOWED_LONG_ALIGNERS = {"minimap2"}
+ALLOWED_LR_PRESETS = {"auto", "splice", "splice:hq", "ont_drna"}
+ALLOWED_SPLICE_GUIDE_SOURCES = {"auto", "catalog_gtf", "reference_gtf"}
+ALLOWED_LR_CHEMISTRIES = {"auto", "ont_drna", "isoseq", "ont_cdna"}
+ALLOWED_TRIMMING_TOOLS = {"fastp", "cutadapt"}
+ALLOWED_ADAPTER_MODES = {"auto", "sequences", "explicit", "none"}
+ALLOWED_CDS_ENGINES = {"native", "orfanage", "td2", "orfanage_then_td2"}
 
 
 def require_yaml() -> None:
@@ -33,13 +97,6 @@ def script_paths(config_root_override: Path | None = None) -> tuple[Path, Path, 
     return config_root.parent, config_root, config_root / "_catalog"
 
 
-def _ensure_lib_on_path() -> Path:
-    lib_dir = Path(__file__).resolve().parents[2] / "workflow" / "lib"
-    if str(lib_dir) not in sys.path:
-        sys.path.insert(0, str(lib_dir))
-    return lib_dir
-
-
 def load_yaml(path: str | Path) -> dict[str, Any]:
     require_yaml()
     yaml_path = Path(path)
@@ -52,11 +109,935 @@ def load_yaml(path: str | Path) -> dict[str, Any]:
     return data
 
 
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = deepcopy(base)
+    for key, value in override.items():
+        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
+
+
+def resolve_project_path(path: str | Path, project_root: str | Path) -> Path:
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return candidate
+    return (Path(project_root) / candidate).resolve()
+
+
 def display_path(path: Path, project_root: Path) -> str:
     try:
         return path.resolve().relative_to(project_root.resolve()).as_posix()
     except ValueError:
         return path.resolve().as_posix()
+
+
+def _project_root_from_configfile(configfile: str | Path) -> Path:
+    configfile_path = Path(configfile)
+    if not configfile_path.is_absolute():
+        configfile_path = Path.cwd() / configfile_path
+    configfile_path = configfile_path.resolve()
+    if configfile_path.parent.name == "config":
+        return configfile_path.parent.parent
+    if (
+        configfile_path.parent.name == "runs"
+        and configfile_path.parent.parent.name == "config"
+    ):
+        return configfile_path.parent.parent.parent
+    return Path.cwd().resolve()
+
+
+def _config_root_from_run_config(run_config_path: Path) -> Path:
+    if run_config_path.parent.name == "runs":
+        return run_config_path.parent.parent
+    return run_config_path.parent
+
+
+def resolve_config(configfile: str | Path) -> dict[str, Any]:
+    """Self-contained v2 run/pointer/reference/tools config resolver."""
+    project_root = _project_root_from_configfile(configfile)
+    config_path = resolve_project_path(configfile, project_root)
+    pointer_config = load_yaml(config_path)
+
+    run_config_value = pointer_config.get("run_config")
+    if run_config_value:
+        run_config_path = resolve_project_path(str(run_config_value), project_root)
+        run_config = load_yaml(run_config_path)
+        cli_overrides = {k: v for k, v in pointer_config.items() if k != "run_config"}
+        if cli_overrides:
+            run_config = deep_merge(run_config, cli_overrides)
+        config_root = config_path.parent
+    elif pointer_config.get("schema_version") == 2 and pointer_config.get("route"):
+        run_config_path = config_path
+        run_config = deepcopy(pointer_config)
+        config_root = _config_root_from_run_config(config_path)
+    else:
+        raise ValueError(
+            f"{display_path(config_path, project_root)} must define a non-empty run_config "
+            "(initialize one with: python config/bin/cleanflow.py init-run ...)"
+        )
+
+    if run_config.get("schema_version") != 2:
+        raise ValueError(
+            f"Run config must use schema_version: 2: {display_path(run_config_path, project_root)}"
+        )
+
+    reference_value = run_config.get("reference")
+    if not isinstance(reference_value, str) or not reference_value:
+        raise ValueError("Run config must define reference as a YAML file path")
+    reference_path = resolve_project_path(reference_value, project_root)
+    ref_doc = load_yaml(reference_path)
+    reference = ref_doc.get("reference")
+    if not isinstance(reference, dict):
+        raise ValueError(
+            f"Reference file must contain a top-level 'reference' mapping: {reference_path}"
+        )
+
+    tools_dir = config_root / "tools"
+    tools: dict[str, dict[str, Any]] = {}
+    tool_files: dict[str, str] = {}
+    if tools_dir.exists():
+        for tool_path in sorted(tools_dir.glob("*.yaml")):
+            profile = load_yaml(tool_path)
+            tool_name = str(profile.get("tool") or tool_path.stem)
+            if tool_name in tools:
+                raise ValueError(f"Duplicate tool profile for '{tool_name}'")
+            tools[tool_name] = profile
+            tool_files[tool_name] = display_path(tool_path.resolve(), project_root)
+
+    resolved = deepcopy(run_config)
+    resolved["reference"] = reference
+    resolved["tools"] = tools
+    resolved["_cleanflow"] = {
+        "project_root": project_root.as_posix(),
+        "config_root": display_path(config_root.resolve(), project_root),
+        "configfile": display_path(config_path, project_root),
+        "run_config": display_path(run_config_path, project_root),
+        "reference_file": display_path(reference_path, project_root),
+        "tool_files": dict(sorted(tool_files.items())),
+    }
+    return resolved
+
+
+def _mod(config: Mapping[str, Any], name: str) -> dict[str, Any]:
+    val = (config.get("modules") or {}).get(name, {})
+    return val if isinstance(val, dict) else {}
+
+
+def module_enabled(config: Mapping[str, Any], name: str) -> bool:
+    return bool(_mod(config, name).get("enabled", False))
+
+
+def _resolve_ref_path(config: Mapping[str, Any], value: str | None) -> Path | None:
+    raw = (value or "").strip() if isinstance(value, str) else ""
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_absolute():
+        return p
+    root = Path((config.get("_cleanflow") or {}).get("project_root") or Path.cwd())
+    return (root / p).resolve()
+
+
+def _configured_index(config: Mapping[str, Any], aligner: str) -> str:
+    ref = config.get("reference") or {}
+    indexes = ref.get("indexes") if isinstance(ref.get("indexes"), dict) else {}
+    raw = indexes.get(aligner)
+    if raw is None or str(raw).strip() == "":
+        raw = ref.get(f"{aligner}_index")
+    p = _resolve_ref_path(config, str(raw) if raw is not None else None)
+    return p.as_posix().rstrip("/") if p is not None else ""
+
+
+def _effective_trimming_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    modules = config.get("modules") or {}
+    if isinstance(modules.get("trimming"), Mapping):
+        trim_cfg = dict(modules["trimming"])
+        adapters = (
+            dict(trim_cfg.get("adapters") or {})
+            if isinstance(trim_cfg.get("adapters"), Mapping)
+            else {}
+        )
+        if str(adapters.get("mode", "")).strip().lower() == "explicit":
+            adapters["mode"] = "sequences"
+        trim_cfg.setdefault("enabled", True)
+        trim_cfg.setdefault("tool", "fastp")
+        if adapters:
+            trim_cfg["adapters"] = adapters
+        return trim_cfg
+
+    aln = _mod(config, "alignment")
+    adapters = (
+        dict(aln.get("adapters") or {})
+        if isinstance(aln.get("adapters"), Mapping)
+        else {"mode": "auto"}
+    )
+    if str(adapters.get("mode", "")).strip().lower() == "explicit":
+        adapters["mode"] = "sequences"
+    return {
+        "enabled": bool(aln.get("trim_short_reads", True)),
+        "tool": "fastp",
+        "adapters": adapters,
+    }
+
+
+def _normalize_strandedness(raw: str) -> str:
+    key = (raw or "").strip().lower()
+    return STRAND_ALIASES.get(key, key)
+
+
+def _resolve_opt_path(raw: str, project_root: Path) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    p = Path(val)
+    return (p if p.is_absolute() else (project_root / p).resolve()).as_posix()
+
+
+def load_samples(
+    samples_file: str | Path, project_root: str | Path
+) -> tuple[list[dict[str, str]], list[str]]:
+    root = Path(project_root).resolve()
+    sp = Path(samples_file)
+    if not sp.is_absolute():
+        sp = (root / sp).resolve()
+    if not sp.exists():
+        raise FileNotFoundError(f"Samples file does not exist: {sp}")
+
+    with sp.open("r", encoding="utf-8", newline="") as handle:
+        content = "".join(
+            line for line in handle if not line.lstrip().startswith("#")
+        )
+    reader = csv.DictReader(io.StringIO(content), delimiter="\t")
+    fields = list(reader.fieldnames or [])
+    rows: list[dict[str, str]] = []
+    for raw_row in reader:
+        cleaned = {k: (v or "").strip() for k, v in raw_row.items() if k is not None}
+        if not any(cleaned.values()):
+            continue
+        cleaned.setdefault("unit_id", "")
+        if not cleaned["unit_id"]:
+            cleaned["unit_id"] = "unit1"
+        for col in (
+            "bam",
+            "layout",
+            "fastq_1",
+            "fastq_2",
+            "sra_id",
+            "sra_layout",
+            "sj_tab",
+            "pair_group",
+            "long_read_preset",
+        ):
+            cleaned.setdefault(col, "")
+        cleaned["raw_sra_layout"] = cleaned.get("sra_layout", "")
+        cleaned["sra_layout"] = cleaned.get("sra_layout", "").strip().lower()
+        cleaned["raw_layout"] = cleaned.get("layout", "")
+        cleaned["layout"] = cleaned.get("layout", "").strip().lower()
+        cleaned["raw_strandedness"] = cleaned.get("strandedness", "")
+        cleaned["strandedness"] = _normalize_strandedness(
+            cleaned.get("strandedness", "auto")
+        )
+        for path_col in ("bam", "fastq_1", "fastq_2", "sj_tab"):
+            cleaned[f"resolved_{path_col}"] = _resolve_opt_path(
+                cleaned.get(path_col, ""), root
+            )
+        rows.append(cleaned)
+    return rows, fields
+
+
+def _unit_key(row: dict[str, str]) -> str:
+    return f"{row['sample_id']}__{row.get('unit_id') or 'unit1'}"
+
+
+def _units_by_sample(rows: list[dict[str, str]]) -> dict[str, list[dict[str, str]]]:
+    grouped: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for row in rows:
+        sid = row.get("sample_id", "").strip()
+        if sid:
+            grouped[sid].append(row)
+    return dict(grouped)
+
+
+def _unique_sample_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    seen: set[str] = set()
+    out: list[dict[str, str]] = []
+    for row in rows:
+        sid = row.get("sample_id", "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        out.append(row)
+    return out
+
+
+def _sample_ids(rows: list[dict[str, str]]) -> list[str]:
+    return [r["sample_id"] for r in _unique_sample_rows(rows)]
+
+
+def _sample_metadata(rows: list[dict[str, str]], sample: str, key: str) -> str:
+    values = {row.get(key, "") for row in _units_by_sample(rows)[sample]}
+    if len(values) != 1:
+        raise ValueError(f"Sample {sample} has inconsistent {key}: {sorted(values)}")
+    return values.pop()
+
+
+def _sample_has_bam(row: dict[str, str]) -> bool:
+    return bool(row.get("resolved_bam", "").strip())
+
+
+def _row_has_fastq(row: dict[str, str]) -> bool:
+    return (not _sample_has_bam(row)) and bool(row.get("resolved_fastq_1", "").strip())
+
+
+def _row_has_sra(row: dict[str, str]) -> bool:
+    return (
+        (not _sample_has_bam(row))
+        and (not bool(row.get("resolved_fastq_1", "").strip()))
+        and bool(row.get("sra_id", "").strip())
+    )
+
+
+def _has_sra_samples(rows: list[dict[str, str]]) -> bool:
+    return any(_row_has_sra(row) for row in rows)
+
+
+def _sra_units(rows: list[dict[str, str]]) -> list[str]:
+    return [_unit_key(row) for row in rows if _row_has_sra(row)]
+
+
+def _sample_needs_alignment(row: dict[str, str]) -> bool:
+    return _row_has_fastq(row) or _row_has_sra(row)
+
+
+def _row_is_paired(row: dict[str, str]) -> bool:
+    if row.get("resolved_fastq_1", "").strip():
+        return bool(row.get("resolved_fastq_2", "").strip())
+    if _sample_has_bam(row):
+        return row.get("layout", "").strip().lower() == "paired"
+    return row.get("sra_layout", "").strip().lower() == "paired"
+
+
+def _sample_layout(rows: list[dict[str, str]], sample: str) -> str:
+    layouts = {
+        "paired" if _row_is_paired(row) else "single"
+        for row in _units_by_sample(rows)[sample]
+    }
+    if len(layouts) != 1:
+        raise ValueError(f"Sample {sample} mixes paired-end and single-end units")
+    return layouts.pop()
+
+
+def _sample_has_quant_reads(rows: list[dict[str, str]], sample: str) -> bool:
+    u_rows = _units_by_sample(rows).get(sample, [])
+    return bool(u_rows) and all(
+        bool(r.get("resolved_fastq_1", "").strip()) or bool(r.get("sra_id", "").strip())
+        for r in u_rows
+    )
+
+
+def _short_rna_samples(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [r for r in _unique_sample_rows(rows) if r.get("assay_role") == "short_rna"]
+
+
+def _long_rna_samples(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [r for r in _unique_sample_rows(rows) if r.get("assay_role") == "long_rna"]
+
+
+def _prealigned_bam_samples(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [r for r in _unique_sample_rows(rows) if _sample_has_bam(r)]
+
+
+def _short_align_samples(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [
+        r
+        for r in _unique_sample_rows(rows)
+        if _sample_needs_alignment(r) and r.get("assay_role") in SHORT_ALIGN_ROLES
+    ]
+
+
+def _long_align_samples(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [
+        r
+        for r in _unique_sample_rows(rows)
+        if _sample_needs_alignment(r) and r.get("assay_role") == "long_rna"
+    ]
+
+
+def plan_stringtie_units(
+    config: Mapping[str, Any], rows: list[dict[str, str]]
+) -> list[dict[str, str]]:
+    asm = _mod(config, "assembly")
+    if not asm.get("enabled", False):
+        return []
+    mode = str(asm.get("mode", "auto")).strip().lower()
+    sr_list = _short_rna_samples(rows)
+    lr_list = _long_rna_samples(rows)
+
+    if mode == "short_only":
+        return [
+            {
+                "unit_id": r["sample_id"],
+                "kind": "short",
+                "sr_sample": r["sample_id"],
+                "lr_sample": "",
+                "strandedness": r["strandedness"],
+                "stage_pass": "primary",
+            }
+            for r in sr_list
+        ]
+    if mode == "long_only":
+        return [
+            {
+                "unit_id": r["sample_id"],
+                "kind": "long",
+                "sr_sample": "",
+                "lr_sample": r["sample_id"],
+                "strandedness": r["strandedness"],
+                "stage_pass": "primary",
+            }
+            for r in lr_list
+        ]
+    if mode == "two_stage_lr_then_sr":
+        units: list[dict[str, str]] = [
+            {
+                "unit_id": f"lrpre_{r['sample_id']}",
+                "kind": "long",
+                "sr_sample": "",
+                "lr_sample": r["sample_id"],
+                "strandedness": r["strandedness"],
+                "stage_pass": "lr_preguide",
+            }
+            for r in lr_list
+        ]
+        units.extend(
+            {
+                "unit_id": r["sample_id"],
+                "kind": "short",
+                "sr_sample": r["sample_id"],
+                "lr_sample": "",
+                "strandedness": r["strandedness"],
+                "stage_pass": "primary",
+            }
+            for r in sr_list
+        )
+        return units
+
+    if not lr_list:
+        return [
+            {
+                "unit_id": r["sample_id"],
+                "kind": "short",
+                "sr_sample": r["sample_id"],
+                "lr_sample": "",
+                "strandedness": r["strandedness"],
+                "stage_pass": "primary",
+            }
+            for r in sr_list
+        ]
+    if not sr_list:
+        return [
+            {
+                "unit_id": r["sample_id"],
+                "kind": "long",
+                "sr_sample": "",
+                "lr_sample": r["sample_id"],
+                "strandedness": r["strandedness"],
+                "stage_pass": "primary",
+            }
+            for r in lr_list
+        ]
+
+    lr_by_group: dict[str, list[dict[str, str]]] = {}
+    for lr in lr_list:
+        pg = lr.get("pair_group", "").strip()
+        if pg:
+            lr_by_group.setdefault(pg, []).append(lr)
+
+    used_lr_ids: set[str] = set()
+    units = []
+    for sr in sr_list:
+        pg = sr.get("pair_group", "").strip()
+        matched_lrs = lr_by_group.get(pg, []) if pg else []
+        if matched_lrs:
+            lr = matched_lrs[0]
+            used_lr_ids.add(lr["sample_id"])
+            units.append(
+                {
+                    "unit_id": f"mix_{sr['sample_id']}__{lr['sample_id']}",
+                    "kind": "mixed",
+                    "sr_sample": sr["sample_id"],
+                    "lr_sample": lr["sample_id"],
+                    "strandedness": sr["strandedness"],
+                    "stage_pass": "primary",
+                }
+            )
+        else:
+            units.append(
+                {
+                    "unit_id": sr["sample_id"],
+                    "kind": "short",
+                    "sr_sample": sr["sample_id"],
+                    "lr_sample": "",
+                    "strandedness": sr["strandedness"],
+                    "stage_pass": "primary",
+                }
+            )
+    for lr in lr_list:
+        if lr["sample_id"] not in used_lr_ids:
+            units.append(
+                {
+                    "unit_id": lr["sample_id"],
+                    "kind": "long",
+                    "sr_sample": "",
+                    "lr_sample": lr["sample_id"],
+                    "strandedness": lr["strandedness"],
+                    "stage_pass": "primary",
+                }
+            )
+    return units
+
+
+def required_tools(config: Mapping[str, Any], samples: list[dict[str, str]]) -> list[str]:
+    tools = {"samtools"}
+    trim_cfg = _effective_trimming_config(config)
+    trim_on = bool(trim_cfg.get("enabled", True))
+    t_tool = str(trim_cfg.get("tool") or "fastp").strip().lower()
+
+    if _has_sra_samples(samples):
+        tools.add("sra_tools")
+    if _short_align_samples(samples):
+        tools.add("star")
+        if trim_on and t_tool:
+            tools.add(t_tool)
+    elif (
+        module_enabled(config, "quantification")
+        and str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
+        in {"salmon_fastq", "kallisto"}
+        and trim_on
+        and any(_sample_needs_alignment(r) for r in _short_rna_samples(samples))
+    ):
+        if t_tool:
+            tools.add(t_tool)
+    if _long_align_samples(samples):
+        tools.add("minimap2")
+    if module_enabled(config, "assembly") or config.get("route") == "augment_reference":
+        tools.add("stringtie")
+    if module_enabled(config, "quantification"):
+        eng = str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
+        if eng in {"salmon_bam", "salmon_fastq"}:
+            tools.add("salmon")
+        elif eng == "kallisto":
+            tools.add("kallisto")
+    cds_mod = _mod(config, "cds_calling")
+    if bool(cds_mod.get("enabled", True)):
+        cds_eng = str(cds_mod.get("engine", "native") or "native").strip().lower()
+        if cds_eng in {"orfanage", "orfanage_then_td2"}:
+            tools.add("orfanage")
+        if cds_eng in {"td2", "orfanage_then_td2"}:
+            tools.add("td2")
+    return sorted(tools)
+
+
+def _validate_tool_extras(config: Mapping[str, Any], errors: list[str]) -> None:
+    active_tools = config.get("tools") or {}
+    for tool_name, profile in sorted(active_tools.items()):
+        if tool_name not in MULTI_STAGE_TOOL_SECTIONS or not isinstance(profile, dict):
+            continue
+        allowed = MULTI_STAGE_TOOL_SECTIONS[tool_name]
+        extra = profile.get("extra")
+        if extra in (None, ""):
+            continue
+        if not isinstance(extra, dict):
+            if str(extra).strip():
+                errors.append(
+                    f"tools/{tool_name}.yaml extra must be a stage mapping "
+                    f"({', '.join(sorted(allowed))}), not a nonempty scalar"
+                )
+            continue
+        unknown = sorted(set(extra).difference(allowed))
+        if unknown:
+            errors.append(
+                f"tools/{tool_name}.yaml extra has unknown stage(s): "
+                + ", ".join(unknown)
+                + f" (allowed: {', '.join(sorted(allowed))})"
+            )
+
+
+def _validate_trimming_and_adapters(
+    config: Mapping[str, Any],
+    samples: list[dict[str, str]],
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    has_explicit_trimming = isinstance((config.get("modules") or {}).get("trimming"), dict)
+    trimming = _effective_trimming_config(config)
+    if not bool(trimming.get("enabled", True)):
+        return
+
+    short_fq_units = [
+        r
+        for r in samples
+        if _sample_needs_alignment(r) and r.get("assay_role") in SHORT_ALIGN_ROLES
+    ]
+    if not short_fq_units and not has_explicit_trimming:
+        return
+
+    tool = str(trimming.get("tool") or "").strip().lower()
+    if tool not in ALLOWED_TRIMMING_TOOLS:
+        errors.append(
+            f"Unsupported modules.trimming.tool: '{tool}' (expected one of {sorted(ALLOWED_TRIMMING_TOOLS)})"
+        )
+        return
+
+    tool_params = (((config.get("tools") or {}).get(tool) or {}).get("params") or {})
+    if not isinstance(tool_params, dict):
+        tool_params = {}
+    mod_params = trimming.get("params") if isinstance(trimming.get("params"), dict) else {}
+    effective_params = {**tool_params, **mod_params}
+    poly_a = bool(effective_params.get("poly_a", False))
+    if poly_a and tool != "cutadapt":
+        errors.append(
+            "modules.trimming.params.poly_a is supported only when modules.trimming.tool is cutadapt"
+        )
+
+    adapters = trimming.get("adapters") if isinstance(trimming.get("adapters"), dict) else {}
+    raw_mode = str(adapters.get("mode", "auto") or "auto").strip().lower()
+    if raw_mode not in ALLOWED_ADAPTER_MODES:
+        errors.append("modules.trimming.adapters.mode must be auto, sequences, or none")
+    else:
+        mode = "sequences" if raw_mode == "explicit" else raw_mode
+        if mode == "auto" and tool != "fastp":
+            errors.append(
+                "Adapter auto-detection is supported only when modules.trimming.tool is fastp"
+            )
+        elif mode == "sequences" and short_fq_units:
+            needs_r2 = any(_row_is_paired(r) for r in short_fq_units)
+            if not str(adapters.get("read1") or "").strip():
+                errors.append(
+                    "Adapter mode sequences requires modules.trimming.adapters.read1"
+                )
+            if needs_r2 and not str(adapters.get("read2") or "").strip():
+                errors.append(
+                    "Paired-end adapter mode sequences requires modules.trimming.adapters.read2"
+                )
+        elif mode == "none" and not poly_a and short_fq_units:
+            warnings.append(
+                "Trimming is enabled without adapter removal (adapters.mode: none)"
+            )
+
+    conflicts = sorted(ADAPTER_TOOL_KEYS.get(tool, set()).intersection(tool_params))
+    if conflicts:
+        errors.append(
+            f"Adapter settings belong in modules.trimming.adapters; remove from tools/{tool}.yaml: "
+            + ", ".join(conflicts)
+        )
+
+
+def validate_resolved_config(
+    config: Mapping[str, Any],
+    samples: list[dict[str, str]],
+    sample_fields: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Self-contained contextual validation across run, reference, tool, and sample files."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if config.get("schema_version") != 2:
+        errors.append("Run config must set schema_version: 2")
+
+    route = str(config.get("route") or "").strip()
+    if route not in ALLOWED_ROUTES:
+        errors.append(
+            f"Unsupported route '{route}' (expected one of {sorted(ALLOWED_ROUTES)})"
+        )
+        return errors, warnings
+
+    if not config.get("results_dir"):
+        errors.append("Run config must define results_dir")
+
+    req_cols = {"sample_id", "condition", "assay_role", "strandedness"}
+    if sample_fields is not None:
+        field_set = set(sample_fields)
+        if not req_cols.issubset(field_set):
+            missing_cols = sorted(req_cols - field_set)
+            errors.append(
+                f"Samples TSV is missing required column(s): {', '.join(missing_cols)}"
+            )
+        if not ({"bam", "fastq_1", "sra_id"} & field_set):
+            errors.append(
+                "Samples TSV must include at least one input column ('bam', 'fastq_1', and/or 'sra_id')"
+            )
+
+    if not samples:
+        errors.append("Samples TSV must contain at least one sample row")
+
+    has_unit_col = sample_fields is None or ("unit_id" in set(sample_fields))
+    seen_units: set[str] = set()
+    seen_ids_without_unit_col: set[str] = set()
+
+    for idx, row in enumerate(samples, 1):
+        sid = row.get("sample_id", "").strip()
+        if not sid:
+            errors.append(f"Row {idx} in samples TSV has an empty sample_id")
+            continue
+
+        ukey = _unit_key(row)
+        if not has_unit_col:
+            if sid in seen_ids_without_unit_col:
+                errors.append(
+                    f"Duplicate sample_id '{sid}' in samples TSV (add a 'unit_id' column to group multi-lane/multi-run units)"
+                )
+            seen_ids_without_unit_col.add(sid)
+        elif ukey in seen_units:
+            errors.append(f"Duplicate sample/unit combination '{ukey}' in samples TSV")
+        seen_units.add(ukey)
+
+        if not row.get("condition", "").strip():
+            errors.append(f"Sample '{sid}' must specify a non-empty condition")
+
+        role = row.get("assay_role", "").strip()
+        if role not in ALLOWED_ROLES:
+            errors.append(
+                f"Sample '{sid}' has invalid assay_role '{role}' "
+                f"(expected one of {sorted(ALLOWED_ROLES)})"
+            )
+
+        strand = row.get("strandedness", "").strip()
+        if strand not in ALLOWED_STRANDS:
+            errors.append(
+                f"Sample '{sid}' has invalid strandedness '{row.get('raw_strandedness', strand)}' "
+                "(expected reverse, forward, unstranded, or auto)"
+            )
+
+        bam_p = row.get("resolved_bam", "")
+        fq1_p = row.get("resolved_fastq_1", "")
+        fq2_p = row.get("resolved_fastq_2", "")
+        sra = row.get("sra_id", "").strip()
+        raw_sra_layout = row.get("raw_sra_layout", "").strip()
+        sra_layout = row.get("sra_layout", "").strip()
+        raw_layout = row.get("raw_layout", "").strip()
+        bam_layout = row.get("layout", "").strip()
+
+        if raw_sra_layout and sra_layout not in {"single", "paired"}:
+            errors.append(
+                f"Sample '{sid}' has invalid sra_layout '{raw_sra_layout}' (expected single or paired)"
+            )
+        if raw_layout and bam_layout not in {"single", "paired"}:
+            errors.append(
+                f"Sample '{sid}' has invalid layout '{raw_layout}' (expected single or paired)"
+            )
+
+        if not bam_p and not fq1_p and not sra:
+            errors.append(
+                f"Sample '{sid}' must provide a 'bam' path, a 'fastq_1' path, or an 'sra_id'"
+            )
+        if bam_p and not Path(bam_p).exists():
+            warnings.append(
+                f"BAM path for sample '{sid}' does not exist yet: {row.get('bam')}"
+            )
+        if _row_has_fastq(row):
+            if not Path(fq1_p).exists():
+                warnings.append(
+                    f"FASTQ R1 path for sample '{sid}' does not exist yet: {row.get('fastq_1')}"
+                )
+            if fq2_p:
+                if role == "long_rna":
+                    errors.append(
+                        f"Long-read sample '{sid}' ('long_rna') cannot specify paired-end fastq_2"
+                    )
+                elif not Path(fq2_p).exists():
+                    warnings.append(
+                        f"FASTQ R2 path for sample '{sid}' does not exist yet: {row.get('fastq_2')}"
+                    )
+        elif _row_has_sra(row):
+            if role == "long_rna" and sra_layout == "paired":
+                errors.append(
+                    f"Long-read SRA sample '{sid}' ('long_rna') cannot use sra_layout='paired'"
+                )
+
+        lr_preset = row.get("long_read_preset", "").strip().lower()
+        if lr_preset and lr_preset not in ALLOWED_LR_PRESETS:
+            errors.append(
+                f"Sample '{sid}' has invalid long_read_preset '{row.get('long_read_preset')}' "
+                f"(expected one of {sorted(ALLOWED_LR_PRESETS)})"
+            )
+
+    by_sample = _units_by_sample(samples)
+    for sid in _sample_ids(samples):
+        u_rows = by_sample[sid]
+        if len(u_rows) > 1:
+            for meta_key in ("condition", "assay_role", "strandedness", "pair_group"):
+                try:
+                    _sample_metadata(samples, sid, meta_key)
+                except ValueError as exc:
+                    errors.append(str(exc))
+            if any(_sample_has_bam(r) for r in u_rows):
+                errors.append(
+                    f"Multi-unit sample '{sid}' cannot supply pre-aligned 'bam' rows across multiple units; "
+                    "use one BAM row per sample_id or align multi-unit FASTQ/SRA inputs"
+                )
+            else:
+                try:
+                    _sample_layout(samples, sid)
+                except ValueError as exc:
+                    errors.append(str(exc))
+
+    sr_rows = _short_rna_samples(samples)
+    lr_rows = _long_rna_samples(samples)
+
+    if module_enabled(config, "quantification") or module_enabled(config, "jcc_evaluation"):
+        if not sr_rows:
+            errors.append(
+                "At least one 'short_rna' sample is required when quantification or jcc_evaluation is enabled"
+            )
+
+    if module_enabled(config, "quantification"):
+        q_eng = str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
+        if q_eng not in ALLOWED_QUANT_ENGINES:
+            errors.append(
+                f"quantification.engine must be one of {sorted(ALLOWED_QUANT_ENGINES)}, got '{q_eng}'"
+            )
+        elif q_eng in {"salmon_fastq", "kallisto"}:
+            for sr in sr_rows:
+                if not _sample_has_quant_reads(samples, sr["sample_id"]):
+                    errors.append(
+                        f"short_rna sample '{sr['sample_id']}' requires fastq_1 or sra_id when quantification.engine is '{q_eng}'"
+                    )
+
+    if route == "prune_reference" and not module_enabled(config, "pruning"):
+        errors.append("Route 'prune_reference' requires modules.pruning.enabled: true")
+
+    if module_enabled(config, "pruning"):
+        unexp = str(
+            _mod(config, "pruning").get("unexpressed_genes", "keep_canonical")
+        ).lower()
+        if unexp not in ALLOWED_UNEXPRESSED_POLICIES:
+            errors.append(
+                f"pruning.unexpressed_genes must be one of {sorted(ALLOWED_UNEXPRESSED_POLICIES)}, got '{unexp}'"
+            )
+
+    if route == "augment_reference":
+        if not module_enabled(config, "assembly"):
+            errors.append(
+                "Route 'augment_reference' requires modules.assembly.enabled: true"
+            )
+        else:
+            asm = _mod(config, "assembly")
+            mode = str(asm.get("mode", "auto")).lower()
+            if mode not in ALLOWED_ASSEMBLY_MODES:
+                errors.append(
+                    f"assembly.mode must be one of {sorted(ALLOWED_ASSEMBLY_MODES)}, got '{mode}'"
+                )
+            elif mode == "long_only" and not lr_rows:
+                errors.append("assembly.mode: long_only requires at least one 'long_rna' sample")
+            elif mode == "two_stage_lr_then_sr" and (not lr_rows or not sr_rows):
+                errors.append(
+                    "assembly.mode: two_stage_lr_then_sr requires both 'long_rna' and 'short_rna' samples"
+                )
+            units = plan_stringtie_units(config, samples)
+            if not units:
+                errors.append("No eligible StringTie assembly units could be planned from samples TSV")
+
+            merger = asm.get("merger") if isinstance(asm.get("merger"), dict) else {}
+            m_eng = str(merger.get("engine", "native")).lower()
+            if m_eng not in ALLOWED_MERGER_ENGINES:
+                errors.append(
+                    f"assembly.merger.engine must be one of {sorted(ALLOWED_MERGER_ENGINES)}, got '{m_eng}'"
+                )
+
+    aln_cfg = _mod(config, "alignment")
+    if aln_cfg:
+        s_aln = str(aln_cfg.get("short_aligner", "star")).lower()
+        if s_aln not in ALLOWED_SHORT_ALIGNERS:
+            errors.append(
+                f"alignment.short_aligner must be one of {sorted(ALLOWED_SHORT_ALIGNERS)}, got '{s_aln}'"
+            )
+        l_aln = str(aln_cfg.get("long_aligner", "minimap2")).lower()
+        if l_aln not in ALLOWED_LONG_ALIGNERS:
+            errors.append(
+                f"alignment.long_aligner must be one of {sorted(ALLOWED_LONG_ALIGNERS)}, got '{l_aln}'"
+            )
+        lr_p = str(aln_cfg.get("long_read_preset", "auto")).lower()
+        if lr_p not in ALLOWED_LR_PRESETS:
+            errors.append(
+                f"alignment.long_read_preset must be one of {sorted(ALLOWED_LR_PRESETS)}, got '{lr_p}'"
+            )
+        sg_src = str(aln_cfg.get("splice_guide_source", "auto") or "auto").strip().lower()
+        if sg_src not in ALLOWED_SPLICE_GUIDE_SOURCES:
+            errors.append(
+                f"alignment.splice_guide_source must be one of {sorted(ALLOWED_SPLICE_GUIDE_SOURCES)}, got '{sg_src}'"
+            )
+        elif (
+            sg_src == "catalog_gtf"
+            and bool(aln_cfg.get("use_splice_guide", True))
+            and not (config.get("reference") or {}).get("catalog_gtf")
+        ):
+            errors.append(
+                "alignment.splice_guide_source is 'catalog_gtf', but reference.catalog_gtf is not set"
+            )
+
+    _validate_tool_extras(config, errors)
+    _validate_trimming_and_adapters(config, samples, errors, warnings)
+
+    end_cfg = _mod(config, "end_calling")
+    if end_cfg:
+        lr_chem = str(end_cfg.get("long_read_chemistry", "auto") or "auto").strip().lower()
+        if lr_chem not in ALLOWED_LR_CHEMISTRIES:
+            errors.append(
+                f"end_calling.long_read_chemistry must be one of {sorted(ALLOWED_LR_CHEMISTRIES)}, got '{lr_chem}'"
+            )
+
+    cds_cfg = _mod(config, "cds_calling")
+    if cds_cfg and bool(cds_cfg.get("enabled", True)):
+        c_eng = str(cds_cfg.get("engine", "native") or "native").strip().lower()
+        if c_eng not in ALLOWED_CDS_ENGINES:
+            errors.append(
+                f"cds_calling.engine must be one of {sorted(ALLOWED_CDS_ENGINES)}, got '{c_eng}'"
+            )
+
+    ref = config.get("reference") or {}
+    if not ref.get("fasta"):
+        errors.append("reference.fasta is required")
+    elif not (_resolve_ref_path(config, str(ref["fasta"])) or Path("")).exists():
+        warnings.append(f"Reference FASTA path does not exist yet: {ref['fasta']}")
+
+    if not ref.get("gtf"):
+        errors.append("reference.gtf is required")
+    elif not (_resolve_ref_path(config, str(ref["gtf"])) or Path("")).exists():
+        warnings.append(f"Reference GTF path does not exist yet: {ref['gtf']}")
+
+    if ref.get("catalog_gtf"):
+        cat_p = _resolve_ref_path(config, str(ref["catalog_gtf"]))
+        if cat_p is not None and not cat_p.exists():
+            warnings.append(
+                f"Optional catalog_gtf path does not exist yet: {ref['catalog_gtf']}"
+            )
+
+    if ref.get("star_index") and not (ref.get("indexes") or {}).get("star"):
+        si_p = _configured_index(config, "star")
+        if si_p and not Path(si_p).exists():
+            warnings.append(
+                f"Configured star_index directory does not exist yet (will be built if needed): {ref['star_index']}"
+            )
+    if ref.get("minimap2_index") and not (ref.get("indexes") or {}).get("minimap2"):
+        mi_p = _configured_index(config, "minimap2")
+        if mi_p and not Path(mi_p).exists():
+            warnings.append(
+                f"Configured minimap2_index file does not exist yet (will be built if needed): {ref['minimap2_index']}"
+            )
+
+    active_tools = config.get("tools") or {}
+    missing_tools = [t for t in required_tools(config, samples) if t not in active_tools]
+    if missing_tools:
+        errors.append(
+            "Missing tool configurations: "
+            + ", ".join(missing_tools)
+            + ". Add each with: python config/bin/cleanflow.py add-tool <tool>"
+        )
+
+    return errors, warnings
 
 
 def catalog_manifest(catalog_root: Path | None = None) -> dict[str, Any]:
@@ -274,20 +1255,7 @@ def command_activate_run(args: argparse.Namespace) -> int:
 
 
 def command_explain(args: argparse.Namespace) -> int:
-    _ensure_lib_on_path()
-    from config import module_enabled, resolve_config
-    from params import effective_trimming_config
-    from samples import (
-        load_samples,
-        long_align_samples,
-        plan_stringtie_units,
-        prealigned_bam_samples,
-        sample_ids,
-        short_align_samples,
-        sra_units,
-    )
-    from validation import required_tools
-
+    require_yaml()
     resolved = resolve_config(args.configfile)
     meta = resolved["_cleanflow"]
     project_root = Path(meta["project_root"])
@@ -309,12 +1277,20 @@ def command_explain(args: argparse.Namespace) -> int:
 
     if args.topic == "trimming" and "trimming" not in (resolved.get("modules") or {}):
         print(f"# Effective trimming settings (derived from {meta['run_config']}):")
-        print(yaml.safe_dump({"trimming": effective_trimming_config(resolved)}, sort_keys=False).rstrip())
+        print(
+            yaml.safe_dump(
+                {"trimming": _effective_trimming_config(resolved)}, sort_keys=False
+            ).rstrip()
+        )
         return 0
 
     if args.topic and args.topic in (resolved.get("modules") or {}):
         print(f"# Module '{args.topic}' (defined in {meta['run_config']}):")
-        print(yaml.safe_dump({args.topic: resolved["modules"][args.topic]}, sort_keys=False).rstrip())
+        print(
+            yaml.safe_dump(
+                {args.topic: resolved["modules"][args.topic]}, sort_keys=False
+            ).rstrip()
+        )
         return 0
 
     if args.topic == "reference":
@@ -331,14 +1307,14 @@ def command_explain(args: argparse.Namespace) -> int:
     inactive_tools = sorted(set(meta["tool_files"]) - set(used_tools))
     enabled_mods = [
         m
-        for m, cfg in (resolved.get("modules") or {}).items()
+        for m in (resolved.get("modules") or {})
         if (m == "alignment") or module_enabled(resolved, m)
     ]
-    n_samples = len(sample_ids(rows))
-    n_bam = len(prealigned_bam_samples(rows))
-    n_sr_fq = len(short_align_samples(rows))
-    n_lr_fq = len(long_align_samples(rows))
-    n_sra = len(sra_units(rows))
+    n_samples = len(_sample_ids(rows))
+    n_bam = len(_prealigned_bam_samples(rows))
+    n_sr_fq = len(_short_align_samples(rows))
+    n_lr_fq = len(_long_align_samples(rows))
+    n_sra = len(_sra_units(rows))
     fq_label = "FASTQ/SRA" if n_sra else "FASTQ"
     sra_note = f", {n_sra} SRA unit(s)" if n_sra else ""
 
@@ -363,11 +1339,6 @@ def command_explain(args: argparse.Namespace) -> int:
 
 
 def command_validate(args: argparse.Namespace) -> int:
-    _ensure_lib_on_path()
-    from config import resolve_config
-    from samples import load_samples
-    from validation import validate_resolved_config
-
     resolved = resolve_config(args.configfile)
     project_root = Path(resolved["_cleanflow"]["project_root"])
     rows, fields = load_samples(resolved["samples"], project_root)

@@ -28,7 +28,7 @@ if SHORT_ALIGN_IDS:
         rule build_star_index:
             input:
                 fasta=FASTA_FILE,
-                gtf=([STAGE0_GTF] if ALIGN_USE_SPLICE_GUIDE else [])
+                gtf=([ALIGN_SPLICE_GUIDE_GTF] if ALIGN_SPLICE_GUIDE_GTF else [])
             output:
                 marker=touch(aligner_index_marker(config, RESULTS_DIR, "star"))
             log:
@@ -43,14 +43,38 @@ if SHORT_ALIGN_IDS:
             params:
                 genome_dir=STAR_GENOME_DIR,
                 sa_nbases=configured_star_sa_nbases(config),
-                gtf_arg=lambda wc, input: (
-                    f"--sjdbGTFfile '{input.gtf[0]}'" if len(input.gtf) > 0 else ""
-                ),
-                idx_args=render_star_index_args(config, has_gtf=ALIGN_USE_SPLICE_GUIDE)
+                has_gtf=("1" if ALIGN_SPLICE_GUIDE_GTF else "0"),
+                gtf_in=ALIGN_SPLICE_GUIDE_GTF,
+                idx_args=render_star_index_args(
+                    config, has_gtf=bool(ALIGN_SPLICE_GUIDE_GTF)
+                )
             shell:
                 """
                 set -euo pipefail
                 mkdir -p {params.genome_dir:q} $(dirname {log:q})
+                tmpdir=""
+                cleanup() {{
+                    if [ -n "$tmpdir" ] && [ -d "$tmpdir" ]; then
+                        rm -rf "$tmpdir"
+                    fi
+                }}
+                trap cleanup EXIT
+
+                gtf_args=()
+                if [ "{params.has_gtf}" = "1" ]; then
+                    gtf_src={params.gtf_in:q}
+                    case "$gtf_src" in
+                        *.gz)
+                            tmpdir=$(mktemp -d)
+                            gzip -dc "$gtf_src" > "$tmpdir/splice_guide.gtf"
+                            gtf_args=(--sjdbGTFfile "$tmpdir/splice_guide.gtf")
+                            ;;
+                        *)
+                            gtf_args=(--sjdbGTFfile "$gtf_src")
+                            ;;
+                    esac
+                fi
+
                 sa_nb="{params.sa_nbases}"
                 if [ -z "$sa_nb" ]; then
                     sa_nb=$(awk '!/^>/ {{bp += length($0)}} END {{if (bp < 64) bp = 64; v = int(log(bp)/log(2)/2 - 1); if (v < 4) v = 4; if (v > 14) v = 14; print v}}' {input.fasta:q})
@@ -61,7 +85,7 @@ if SHORT_ALIGN_IDS:
                     --outFileNamePrefix {params.genome_dir:q}/ \
                     --genomeFastaFiles {input.fasta:q} \
                     --genomeSAindexNbases "$sa_nb" \
-                    {params.gtf_arg} {params.idx_args} > {log:q} 2>&1
+                    "${{gtf_args[@]}}" {params.idx_args} > {log:q} 2>&1
                 """
 
     _SHORT_ALIGN_REGEX = "|".join(re.escape(sid) for sid in SHORT_ALIGN_IDS)
@@ -115,12 +139,12 @@ if SHORT_ALIGN_IDS:
 
 
 if LONG_ALIGN_IDS:
-    if ALIGN_USE_SPLICE_GUIDE:
+    if ALIGN_SPLICE_GUIDE_GTF:
         MINIMAP2_JUNC_BED = f"{RESULTS_DIR}/reference/minimap2/{GENOME_SLUG}.splice_guide.bed"
 
         rule build_minimap2_junc_bed:
             input:
-                gtf=STAGE0_GTF
+                gtf=ALIGN_SPLICE_GUIDE_GTF
             output:
                 bed=temp(MINIMAP2_JUNC_BED)
             log:
@@ -213,7 +237,7 @@ if LONG_ALIGN_IDS:
             fq=lambda wc: alignment_fastq_1(
                 SAMPLES, wc.sample, RESULTS_DIR, use_trimmed=False
             ),
-            junc_bed=([MINIMAP2_JUNC_BED] if ALIGN_USE_SPLICE_GUIDE else [])
+            junc_bed=([MINIMAP2_JUNC_BED] if ALIGN_SPLICE_GUIDE_GTF else [])
         output:
             bam=f"{RESULTS_DIR}/aligned/long/{{sample}}.bam",
             bai=f"{RESULTS_DIR}/aligned/long/{{sample}}.bam.bai"

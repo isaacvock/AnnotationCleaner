@@ -17,6 +17,7 @@ import yaml
 
 from annotcleaner.gtf_graph import GeneLocus, TranscriptModel, TranscriptomeGTF, load_gtf
 from config import resolve_config
+from params import render_star_align_args
 from refs import STAR_INDEX_FILES, aligner_index_inputs, aligner_index_prefix, configured_index_is_ready
 from samples import load_samples
 from validation import validate_resolved_config
@@ -254,6 +255,21 @@ def test_cleanflow_add_tool_and_snakeverse_validation_conventions(tmp_path: Path
     errs_ex2, _ = validate_resolved_config(resolved_extra2, rows, fields)
     assert any("tools/sra_tools.yaml extra has unknown stage(s): unknown_stage" in e for e in errs_ex2)
 
+    # 7. Default STAR twopassMode: Basic and alignment.splice_guide_source validation
+    star_rendered = render_star_align_args(resolved, is_gzipped=True)
+    assert "--twopassMode" in star_rendered and "Basic" in star_rendered
+
+    resolved_bad_sg = resolve_config(ptr)
+    resolved_bad_sg["modules"]["alignment"]["splice_guide_source"] = "invalid_source"
+    errs_sg1, _ = validate_resolved_config(resolved_bad_sg, rows, fields)
+    assert any("alignment.splice_guide_source" in e for e in errs_sg1)
+
+    resolved_missing_cat = resolve_config(ptr)
+    resolved_missing_cat["reference"]["catalog_gtf"] = ""
+    resolved_missing_cat["modules"]["alignment"]["splice_guide_source"] = "catalog_gtf"
+    errs_sg2, _ = validate_resolved_config(resolved_missing_cat, rows, fields)
+    assert any("reference.catalog_gtf is not set" in e for e in errs_sg2)
+
 
 def test_snakemake_dryrun_multiunit_sra_and_cutadapt_dag(tmp_path: Path):
     """Verify Snakemake dry-run DAG for mixed BAM + local FASTQ + multi-unit SRA + cutadapt + salmon_fastq."""
@@ -380,6 +396,48 @@ def test_snakemake_dryrun_multiunit_sra_and_cutadapt_dag(tmp_path: Path):
         check=True,
     )
     assert "salmon_fastq_quant" in dry_sf.stdout
+
+    # Verify splice_guide_source: auto routes catalog_gtf (when set) to build_star_index & build_minimap2_junc_bed
+    cat_gtf_p = proj / "full_catalog.gtf"
+    cat_gtf_p.write_text("placeholder\n", encoding="utf-8")
+    (proj / "config/references/hg38.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "reference": {
+                    "name": "hg38",
+                    "fasta": str(proj / "genome.fa"),
+                    "gtf": str(proj / "guide.gtf"),
+                    "catalog_gtf": str(cat_gtf_p),
+                    "indexes": {"star": None, "minimap2": None},
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    dry_cat = subprocess.run(
+        [bins["snakemake"], "--dry-run", "-p", "--cores", "2"],
+        cwd=str(proj),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "full_catalog.gtf" in dry_cat.stdout
+    assert "--twopassMode" in dry_cat.stdout and "Basic" in dry_cat.stdout
+
+    # Override splice_guide_source: reference_gtf -> uses stage0_reference.gtf instead of full_catalog.gtf for junc-bed
+    rcfg["modules"]["alignment"]["splice_guide_source"] = "reference_gtf"
+    run_p.write_text(yaml.safe_dump(rcfg, sort_keys=False), encoding="utf-8")
+    dry_ref = subprocess.run(
+        [bins["snakemake"], "--dry-run", "-p", "--cores", "2"],
+        cwd=str(proj),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "gtf-to-junc-bed --gtf results/sra_dag/annotations/stage0_reference.gtf" in " ".join(dry_ref.stdout.split())
 
 
 def test_live_snakemake_sra_download_cutadapt_multiunit_and_bam_mix(tmp_path: Path):
@@ -644,8 +702,12 @@ for src in matched:
     trimmed_r1s = sorted(p.name for p in (res_dir / "fastq/trimmed").glob("*_R1.fastq.gz"))
     assert trimmed_r1s == ["KO_sra__U1_R1.fastq.gz", "WT_sra__U1_R1.fastq.gz", "WT_sra__U2_R1.fastq.gz"]
 
-    # 3. Verify STAR index built under SnakeVerse-convention `reference/star/hg38` and merged both WT_sra units into one BAM!
+    # 3. Verify STAR index built under `reference/star/hg38` FROM `catalog_gtf` (including catalog-only introns 1251..2000 & 2241..3000!)
+    #    and merged both WT_sra units into one BAM via two-pass STAR!
     assert all((res_dir / "reference/star/hg38" / fn).exists() for fn in STAR_INDEX_FILES)
+    sjdb_txt = (res_dir / "reference/star/hg38/sjdbList.fromGTF.out.tab").read_text(encoding="utf-8")
+    assert "1251\t2000" in sjdb_txt
+    assert "2241\t3000" in sjdb_txt
     aligned_short = sorted(p.name for p in (res_dir / "aligned/short").glob("*.bam"))
     assert aligned_short == ["KO_sra.bam", "WT_sra.bam"]
     aligned_long = sorted(p.name for p in (res_dir / "aligned/long").glob("*.bam"))
