@@ -1,179 +1,213 @@
 # AnnotationCleaner
 
-`AnnotationCleaner` is a modular, Snakemake-native framework for constructing, pruning, and surgically refining bespoke RNA-seq transcriptome annotations across multi-sample biological cohorts. It combines:
+AnnotationCleaner is a Snakemake pipeline that builds or cleans a transcript isoform annotation tailored to your RNA-seq dataset. Standard reference annotations (such as full GENCODE or Ensembl) contain thousands of isoforms that are unexpressed in any given cell type, while *de novo* or guided transcriptome assemblers like StringTie often introduce overextended 3' UTRs, readthrough fusions, and unsupported splice combinations. Both issues degrade isoform quantification and downstream analyses. AnnotationCleaner addresses this by combining cohort-level read-support filtering, optional StringTie3 assembly and 5'/3'-end data integration, and closed-loop annotation quality scoring powered by [`fastJCC`](https://github.com/isaacvock/fastJCC).
 
-- **Two complementary cleaning routes**:
-  - **`prune_reference` (Route A)**: Start from a comprehensive off-the-shelf annotation (e.g., full GENCODE or Ensembl), prune isoforms lacking condition-replicated unique splice-junction support or above-pre-mRNA exonic coverage, collapse contained sub-chain fragments, and optimize discordant loci with `fastJCC`.
-  - **`augment_reference` (Route B)**: Start from a clean, high-confidence minimal backbone (e.g., MANE Select or `primary_strict`), augment with StringTie3 (`short_rna`, `long_rna` `-L`, or `pair_group`-matched `--mix`), merge across samples with fusion/CDS barrier protection, promote known intron chains from an optional comprehensive `catalog_gtf`, and refine assembly mistakes with `fastJCC`.
-- **Three-stage closed-loop `fastJCC` quality auditing**: Quantifies cohort Junction Coverage Compatibility (JCC) at **Stage 0** (initial reference), **Stage 1** (pruned or StringTie-augmented candidate), and **Stage 2** (after `fastJCC`-guided post-hoc UTR/isoform surgery), producing cross-stage gene trajectory tables and a 4-panel diagnostic summary plot.
-- **5'-end (TSS) and 3'-end (CPAS) sequencing integration**: Calls strand-aware TSS and cleavage/polyadenylation peaks from dedicated `end_5p` (CAGE, STRIPE-seq, RAMPAGE, 5' single-cell/bulk) and `end_3p` (QuantSeq, 3'-READS, PAS-seq) libraries—as well as full-length `long_rna` alignments—with internal poly(A) priming and TSO `GGGG` strand-invasion vetoes plus a 4-tier isoform attribution cascade.
-- **Single-pass BAM digestion & genome-BAM Salmon projection**: Scans each coordinate BAM once into a compressed run-length-encoded (RLE) `SampleBamDigest`, collates each short-read BAM once into a temporary query-grouped BAM for Bioconda Rust `salmon >= 2.8` (`salmon quant -a <collated.bam> --annotation <stage.gtf> --genome <fasta>`), and reuses Stage-0 `fastJCC` fragment-bias models in Stages 1 and 2 with zero repeated BAM passes.
+## What's New in v2
 
-Snakemake is the sole workflow runner. The local `config/bin/cleanflow.py` helper only lists, initializes, activates, explains, and validates configuration files; it never executes the workflow.
+**AnnotationCleaner v2 is a complete ground-up rewrite and expansion of the original pipeline.** Configuration files from v1 are not compatible with v2; existing users should initialize a fresh run configuration as shown below.
+
+Major additions and improvements in v2 include:
+
+1. **Two distinct cleaning strategies**:
+   - **Prune an existing comprehensive reference (`prune_reference`)**: Start from an off-the-shelf annotation like full GENCODE and remove isoforms whose unique splice junctions or unique exonic regions lack support above intronic pre-mRNA background across your biological conditions.
+   - **Augment a minimal clean reference (`augment_reference`)**: Start from a high-confidence minimal reference (such as MANE Select or a strict primary-isoform GTF), assemble expressed isoforms with StringTie3 from short and/or long reads, and merge across samples while blocking multi-gene readthrough chimeras.
+2. **Three-stage JCC scoring and automated post-hoc refinement**: Uses [`fastJCC`](https://github.com/isaacvock/fastJCC) to score Junction Coverage Compatibility (JCC) on (a) your initial reference, (b) the pruned or StringTie-augmented annotation, and (c) the final annotation after targeted cleanup of UTR overextensions and discordant isoforms—only keeping post-hoc edits at loci where compatibility improves.
+3. **5'-end and 3'-end sequencing support**: Optionally supply dedicated 5'-end (e.g., CAGE, STRIPE-seq, RAMPAGE) and/or 3'-end (e.g., QuantSeq, 3'-READS, PAS-seq) alignments to call high-confidence transcription start sites (TSSs) and cleavage/polyadenylation sites (CPASs) and anchor transcript ends.
+4. **Preserved gene metadata and coding sequences**: Retains gene symbols, biotypes, tags, and verified `CDS` / UTR features in the output GTF. When augmenting a minimal reference, novel StringTie splice chains matching an optional comprehensive `catalog_gtf` (e.g., full GENCODE) automatically inherit their official `ENST` transcript IDs and coding sequences.
+5. **Substantially faster execution**: Scans each BAM once and quantifies isoforms directly from genome BAMs with Salmon (`>= 2.8`), eliminating slow `featureCounts` passes and R post-processing bottlenecks.
 
 ---
 
-## Configuration in One Minute
+## Inputs
 
-`AnnotationCleaner` uses the explicit v2 generator architecture of `SnakeVerse` and `SimVerse`:
-
-```text
-config/config.yaml              active-run pointer
-config/runs/<run>.yaml          complete route, module, and resource configuration (schema_version: 2)
-config/samples/<run>.tsv        cohort samples, conditions, assay roles, and BAM paths
-config/references/<genome>.yaml genome FASTA, starting reference GTF, and optional catalog_gtf
-config/tools/<tool>.yaml        advanced tool settings (stringtie, salmon, kallisto, samtools)
-```
-
-`config/_catalog/` is the shipped catalog of route recipes, sample templates, schemas, reference templates, and tool defaults. Users do not edit `config/_catalog/`; running `cleanflow.py init-run` materializes a self-contained run config and compatible toolbox into the active directories above with no hidden runtime inheritance.
+1. **Aligned RNA-seq BAM files** (coordinate-sorted or unsorted STAR genomic BAMs) from one or more samples/conditions:
+   - Short-read RNA-seq (`short_rna`), plus optional long-read RNA-seq (`long_rna`), 5'-end sequencing (`end_5p`), and/or 3'-end sequencing (`end_3p`).
+2. **Genome FASTA file** (`.fa` / `.fasta`).
+3. **Starting reference annotation** (`.gtf`), plus an optional comprehensive **`catalog_gtf`** when running `augment_reference`.
 
 ---
 
 ## Quickstart
 
-### 1. Create a Snakemake Deployment Environment
-
-Install [Miniforge](https://github.com/conda-forge/miniforge), then create a lightweight Snakemake runner environment (and ensure [`fastJCC`](../fastJCC) is either installed or checked out alongside `AnnotationCleaner`, or pointed to via `FASTJCC_ROOT`):
+Below are the minimal commands needed to set up, configure, and run AnnotationCleaner on a new dataset. Each step is explained in more detail in the [Detailed Guide](#detailed-guide) below.
 
 ```bash
-mamba create -n deploy_snakemake -c conda-forge -c bioconda \
-  snakemake snakedeploy pyyaml
-conda activate deploy_snakemake
-```
+###
+# 1. ONE-TIME SETUP: CREATE SNAKEMAKE ENVIRONMENT & CLONE REPO
+###
+mamba create -n snakemake -c conda-forge -c bioconda snakemake pyyaml
+conda activate snakemake
 
-### 2. Initialize a Run
+git clone https://github.com/isaacvock/AnnotationCleaner.git
 
-List available routes and recipes, then materialize a run:
+###
+# 2. SET UP A WORKING DIRECTORY FOR YOUR DATASET
+###
+mkdir my_annotation_project
+cd my_annotation_project
+cp -r /path/to/AnnotationCleaner/workflow ./
+cp -r /path/to/AnnotationCleaner/config ./
 
-```bash
-python config/bin/cleanflow.py list routes
-python config/bin/cleanflow.py list recipes --route augment_reference
-
+###
+# 3. INITIALIZE A RUN CONFIGURATION
+#    (See `python config/bin/cleanflow.py list routes` for all options)
+###
 python config/bin/cleanflow.py init-run \
   --route augment_reference \
   --recipe clean_sr \
   --genome hg38 \
   --run-name my_cohort
+
+###
+# 4. EDIT YOUR SAMPLE SHEET & REFERENCE PATHS
+#    - Fill in sample BAM paths & conditions in: config/samples/my_cohort.tsv
+#    - Fill in genome FASTA & GTF paths in:      config/references/hg38.yaml
+#    - (Optional) Review run options in:         config/runs/my_cohort.yaml
+###
+
+###
+# 5. VALIDATE & RUN PIPELINE
+###
+python config/bin/cleanflow.py validate
+snakemake --cores all --use-conda --rerun-triggers mtime --show-failed-logs
 ```
 
-Edit the generated files in this order:
+---
 
-1. **`config/samples/my_cohort.tsv`**: Replace template rows with your cohort samples (`sample_id`, `condition`, `assay_role`, `bam`, `strandedness`, and optional `pair_group` / `fastq_1` / `fastq_2` / `sj_tab`).
-2. **`config/references/hg38.yaml`**: Set `reference.fasta` (required), `reference.gtf` (comprehensive GTF for `prune_reference`, or clean minimal GTF for `augment_reference`), and optional `reference.catalog_gtf` (e.g., full GENCODE v50 for Route B official ID/CDS promotion).
-3. **`config/runs/my_cohort.yaml`**: Review enabled `modules` (`end_calling`, `assembly`, `pruning`, `quantification`, `jcc_evaluation`, `posthoc_surgery`) and per-rule `resources`.
-4. **`config/tools/*.yaml`**: Adjust low-level StringTie, Salmon, Kallisto, or Samtools flags only if needed.
+## Detailed Guide
 
-### 3. Inspect, Validate, and Execute
+### 1. Installing Conda/Mamba and Deploying the Pipeline
+
+AnnotationCleaner installs all of its bioinformatics dependencies (StringTie3, Salmon, Samtools, `fastJCC`, etc.) automatically per rule via Conda/Mamba. If you do not yet have Mamba/Miniforge installed, follow the [Miniforge installation instructions](https://github.com/conda-forge/miniforge), then create a small environment with Snakemake and PyYAML:
+
+```bash
+mamba create -n snakemake -c conda-forge -c bioconda snakemake pyyaml
+conda activate snakemake
+```
+
+You can either run directly inside a cloned `AnnotationCleaner` repository or copy its `workflow/` and `config/` folders into a separate project directory as shown in the Quickstart (copying locally avoids intermittent GitHub `429 Too Many Requests` errors that can occur with remote `snakedeploy` workflows).
+
+### 2. Choosing a Route and Initializing Configuration (`cleanflow.py`)
+
+Rather than putting every possible option for every workflow into one giant `config.yaml`, AnnotationCleaner includes a small configuration helper (`config/bin/cleanflow.py`) that generates a clean set of editable config files for the specific strategy you want to run.
+
+First, pick one of the two cleaning routes and a matching recipe:
+
+| Route | Recipe | Starting `gtf` | When to Use |
+| :--- | :--- | :--- | :--- |
+| `prune_reference` | `comprehensive_sr` | Full GENCODE / Ensembl | Remove unsupported isoforms from a standard reference using short-read RNA-seq and refine discordant loci with `fastJCC`. |
+| `prune_reference` | `comprehensive_with_ends` | Full GENCODE / Ensembl | Same as above, plus 5'-end (`end_5p`) and/or 3'-end (`end_3p`) data to refine TSS and 3' UTR ends. |
+| `augment_reference` | `clean_sr` | MANE / strict primary GTF | Augment a clean minimal reference with short-read StringTie3, optional `catalog_gtf` ID/CDS rescue, and `fastJCC` cleanup. |
+| `augment_reference` | `clean_lr_or_mix` | MANE / strict primary GTF | Augment a clean minimal reference using long-read (`-L`) or paired short+long (`--mix`) StringTie3 and `fastJCC` cleanup. |
+| `augment_reference` | `clean_multimodal` | MANE / strict primary GTF | Combine short/long RNA-seq assembly, 5'-end and/or 3'-end peak calling, `catalog_gtf` rescue, and `fastJCC` cleanup. |
+
+You can list all routes and recipes from the terminal at any time:
+
+```bash
+python config/bin/cleanflow.py list routes
+python config/bin/cleanflow.py list recipes --route prune_reference
+python config/bin/cleanflow.py list recipes --route augment_reference
+```
+
+Initializing a run:
+
+```bash
+python config/bin/cleanflow.py init-run \
+  --route prune_reference \
+  --recipe comprehensive_sr \
+  --genome hg38 \
+  --run-name gencode_pruned
+```
+
+creates (or reuses) five files under `config/`:
+
+```text
+config/samples/gencode_pruned.tsv   Your sample IDs, conditions, assay roles, and BAM paths
+config/references/hg38.yaml         Paths to your genome FASTA, starting GTF, and optional catalog_gtf
+config/runs/gencode_pruned.yaml     Complete settings and resource requests for this run
+config/tools/<tool>.yaml            Advanced CLI settings for StringTie, Salmon, Kallisto, and Samtools
+config/config.yaml                  Pointer recording which run in config/runs/ is currently active
+```
+
+Because `config/references/` and `config/tools/` are shared across runs while `config/runs/<run>.yaml` and `config/samples/<run>.tsv` are per-run, you can initialize multiple runs in the same project directory (for example, comparing `prune_reference` against `augment_reference` on the same cohort) without re-entering reference paths. Switch which run Snakemake targets with:
+
+```bash
+python config/bin/cleanflow.py activate-run <run_name>
+```
+
+### 3. Editing Your Sample Sheet and Reference File
+
+#### `config/samples/<run_name>.tsv`
+
+Replace the template rows in `config/samples/<run_name>.tsv` with your dataset's BAM files. Paths can be absolute or relative to your working directory:
+
+| Column | Required | Description |
+| :--- | :---: | :--- |
+| `sample_id` | Yes | Unique sample name. |
+| `condition` | Yes | Biological group label (e.g., `WT`, `KO`, `day0`, `day14`). Used so condition-specific isoforms are preserved even if absent in other groups. |
+| `assay_role` | Yes | `short_rna`, `long_rna`, `end_5p`, or `end_3p`. |
+| `bam` | Yes | Path to aligned genomic BAM file (sorted or unsorted; sorted/indexed automatically if needed). |
+| `strandedness` | Yes | `reverse` (dUTP/TruSeq; R2 is sense), `forward` (R1 is sense; typical for QuantSeq FWD / CAGE / direct RNA), `unstranded`, or `auto`. |
+| `pair_group` | No | Give a `short_rna` row and a `long_rna` row the same label (e.g., `rep1`) to assemble them jointly with `stringtie --mix`. |
+| `fastq_1`, `fastq_2` | No | Leave blank for default genome-BAM Salmon quantification (`salmon_bam`); only required if you switch quantification to `salmon_fastq` or `kallisto`. |
+| `sj_tab` | No | Optional STAR `SJ.out.tab` file; if left blank, splice junctions are counted directly from the BAM. |
+| `notes` | No | Optional free-text notes. |
+
+#### `config/references/<genome>.yaml`
+
+Fill in your genome files:
+
+- **`fasta`** *(required)*: Genome sequence FASTA used for Salmon bias modeling, `fastJCC`, coding-sequence verification, and 5'/3'-end internal-priming checks.
+- **`gtf`** *(required)*: Your starting GTF (a comprehensive reference like full GENCODE for `prune_reference`, or a clean minimal reference like MANE Select for `augment_reference`).
+- **`catalog_gtf`** *(optional, recommended for `augment_reference`)*: Path to a comprehensive reference GTF (e.g., full GENCODE). Whenever StringTie assembles a novel multi-exon transcript whose splice-junction chain matches an isoform in `catalog_gtf`, AnnotationCleaner promotes it from a generic `MSTRG` ID to its official `ENST` ID, `ENSG` gene, gene symbol, and verified coding sequence while keeping data-supported 5'/3' UTR ends.
+
+### 4. Key Options in `config/runs/<run_name>.yaml`
+
+Most defaults in `config/runs/<run_name>.yaml` work well out of the box. The options most commonly adjusted are:
+
+- **How unexpressed genes are handled (`modules.pruning.unexpressed_genes`)**:
+  - `keep_canonical` *(default in `prune_reference`)*: For genes with zero expression in your cohort, keeps a single canonical isoform (prioritizing `MANE_Select` / `Ensembl_canonical` / longest `CDS`) and removes secondary isoforms. This keeps gene-level count tables complete without carrying dozens of unexpressed isoforms per silent gene.
+  - `keep_all`: Leaves completely unexpressed genes untouched and only prunes unsupported isoforms within expressed genes.
+  - `drop`: Removes unexpressed genes entirely for a strictly expressed-only GTF.
+- **StringTie assembly mode (`modules.assembly.mode`, for `augment_reference`)**:
+  - `short_only`, `long_only`, `mixed` / `auto` (uses `stringtie --mix` whenever `short_rna` and `long_rna` rows share a `pair_group`), or `two_stage_lr_then_sr` (builds a long-read guide first, then runs short-read assembly).
+- **Quantification engine (`modules.quantification.engine`)**:
+  - `salmon_bam` *(default)*: Quantifies directly from genome BAMs using Salmon (`>= 2.8`), requiring no FASTQs or transcriptome index builds. `salmon_fastq` and `kallisto` are also supported if FASTQs are supplied in the sample sheet.
+- **Rule threads and memory (`resources`)**:
+  - Adjust per-rule `threads`, `mem_mb`, and `runtime_min` at the bottom of `config/runs/<run_name>.yaml` to match your machine or cluster profile.
+
+### 5. Validating and Running the Pipeline
+
+Before launching Snakemake, inspect the active configuration and catch missing paths or mismatched settings early:
 
 ```bash
 python config/bin/cleanflow.py explain
 python config/bin/cleanflow.py validate
-
 snakemake --dry-run
-snakemake --cores 16 --software-deployment-method conda --rerun-triggers mtime
 ```
 
-Switch between multiple runs in the same checkout at any time with:
+Then run the workflow:
 
 ```bash
-python config/bin/cleanflow.py activate-run <other_run_name>
+snakemake --cores all --use-conda --rerun-triggers mtime --show-failed-logs
 ```
 
----
-
-## Cleaning Routes & Recipes
-
-| Route | Recipe | Starting `reference.gtf` | Typical Use Case |
-| :--- | :--- | :--- | :--- |
-| `prune_reference` | `comprehensive_sr` | Full GENCODE / Ensembl | Remove unexpressed / unsupported isoforms from an off-the-shelf reference using short-read RNA-seq + 3-stage `fastJCC` surgery. |
-| `prune_reference` | `comprehensive_with_ends` | Full GENCODE / Ensembl | Same as above, plus 5'-end (`end_5p`) and/or 3'-end (`end_3p`) peak calling and UTR anchoring. |
-| `augment_reference` | `clean_sr` | MANE / `primary_strict` | Augment a clean backbone with short-read StringTie3, Conda-pure barrier merging, optional `catalog_gtf` ID/CDS rescue, and `fastJCC` surgery. |
-| `augment_reference` | `clean_lr_or_mix` | MANE / `primary_strict` | Augment a clean backbone with long-read (`-L`), paired short+long (`--mix`), or two-stage (`two_stage_lr_then_sr`) StringTie3 + `fastJCC` surgery. |
-| `augment_reference` | `clean_multimodal` | MANE / `primary_strict` | Full multimodal augmentation combining `short_rna`, optional `long_rna`, `end_5p`/`end_3p` libraries, `catalog_gtf` rescue, and `fastJCC` surgery. |
-
-### Unexpressed Gene Policies (`modules.pruning.unexpressed_genes`)
-
-In Route A (`prune_reference`), genes with zero expression across all conditions in the current cohort are handled according to `modules.pruning.unexpressed_genes`:
-
-- **`keep_canonical` (default)**: Retains 1 canonical anchor isoform per unexpressed gene (prioritizing `MANE_Select` > `MANE_Plus_Clinical` > `Ensembl_canonical` > `APPRIS` principal > longest verified `CDS` > longest spliced transcript) while pruning redundant secondary isoforms. This keeps downstream gene-level count matrices complete without carrying dozens of dead isoforms per silent locus.
-- **`keep_all`**: Leaves unexpressed genes untouched and prunes unsupported isoforms only within expressed multi-isoform genes.
-- **`drop`**: Removes unexpressed genes completely to yield a strictly tissue-expressed transcriptome.
-
-### Barrier-Protected Merging & `catalog_gtf` Promotion (Route B)
-
-Bioconda currently distributes StringTie `3.0.3`, prior to StringTie `3.0.4`'s revamped `--merge` barrier flags and short-read `--ptf` fixes. `AnnotationCleaner` implements StringTie `3.0.4`'s *"Observed chains first"* barrier-protected merger natively in Python (`modules.assembly.merger.engine: native`, default):
-
-1. **Anti-chimera barriers**: Vetoes novel transcripts whose exons/introns bridge two distinct non-overlapping guide genes (`allow_fusions: false`) or connect distinct guide coding sequences (`allow_cds_bridges: false`).
-2. **Exact intron-chain clustering & replicated terminal election**: Groups multi-exon transcripts by exact ordered intron chain and elects reproducible 5'/3' endpoints (`min_support_5p`, `min_support_3p`) rather than taking the union of noisy readthrough tails across samples.
-3. **`catalog_gtf` official ID & CDS rescue**: When `reference.catalog_gtf` (e.g., full GENCODE) is configured, any novel StringTie transcript whose exact intron chain matches a catalog transcript is automatically promoted from `MSTRG.*` to its official `ENST*` `transcript_id`, `ENSG*` `gene_id`, `gene_name`, biotype, and sequence-verified `CDS` while preserving data-driven 5'/3' UTR boundaries.
+*(On Snakemake 9+, `--software-deployment-method conda` is equivalent to `--use-conda`.)*
 
 ---
 
-## Sample Sheet Format (`config/samples/<run>.tsv`)
-
-| Column | Required | Description |
-| :--- | :--- | :--- |
-| `sample_id` | Yes | Unique sample identifier across all assay roles. |
-| `condition` | Yes | Biological group / condition label (e.g., `WT`, `KO`, `day0`, `day14`). Condition-specific evidence is preserved across both pruning and `fastJCC` surgery. |
-| `assay_role` | Yes | One of `short_rna`, `long_rna`, `end_5p`, or `end_3p`. |
-| `bam` | Yes | Path to aligned genomic BAM (coordinate-sorted or raw unsorted STAR BAM; `AnnotationCleaner` sorts/indexes or symlinks automatically). |
-| `strandedness` | Yes | `reverse` (`ISR`/`--rf`), `forward` (`ISF`/`--fr`), `unstranded`, or `auto`. |
-| `pair_group` | Optional | Shared label linking a `short_rna` row and `long_rna` row from the same biological replicate for `stringtie --mix`. |
-| `fastq_1`, `fastq_2` | Optional | Only needed when `modules.quantification.engine` is switched from default `salmon_bam` to `salmon_fastq` or `kallisto`. |
-| `sj_tab` | Optional | Optional pre-computed STAR `SJ.out.tab` path; if blank, splice junctions are extracted during the single-pass `SampleBamDigest`. |
-| `notes` | Optional | Free-text metadata notes. |
-
----
-
-## Closed-Loop Stage-2 `fastJCC` Surgical Operators
-
-After Stage-1 `fastJCC` identifies discordant loci (`systematic_jcc >= jcc_trigger_threshold`, large quantification redistribution gap `systematic_jcc - weighted_jcc_opt >= quant_gap_threshold`, high unannotated splice leakage `weighted_novel_sj_frac >= novel_sj_rescue_frac`, or readthrough candidates), Stage 2 applies five targeted operators in biological order:
-
-1. **Readthrough Chimera De-Fusion**: Splits multi-gene readthrough transcripts at intergenic valleys lacking splice support.
-2. **PELT Step-Down Terminal UTR Trimming**: Runs a Numba-compiled Pruned Exact Linear Time (PELT) Poisson-deviance changepoint detector along terminal 3' and 5' exons—catching readthrough 3' tails even when tail coverage remains above the `2x` intronic floor—and snaps cuts to nearby `end_3p`/`end_5p` summits or canonical `AATAAA`/`ATTAAA` PAS hexamers when available.
-3. **Sibling Terminal UTR Harmonization**: Transfers empirically supported 3'/5' UTR boundaries across sibling isoforms sharing the same terminal splice acceptor/donor so truncated guide stubs do not distort effective-length EM read allocation.
-4. **Ghost / Parasitic Isoform Pruning**: Prunes transcripts carrying constitutively over-predicted "ghost" junctions (`z_residual <= -3.0` across all expressed conditions) while protecting `CONDITION_SPECIFIC_FLAG` alternative splicing loci.
-5. **Catalog Missing-SJ Rescue**: Rescues missing `catalog_gtf` isoforms that explain high unannotated splice-junction leakage (`weighted_novel_sj_frac >= 0.15`) at annotated splice sites.
-
-Every modified locus is scored immediately via a local millisecond EM + `fastJCC` evaluator (`require_monotonic_jcc: true`); edits that do not improve compatibility are rolled back ("do-no-harm" checkpointing), followed by sequence-verified `CDS` / `start_codon` / `stop_codon` / `UTR` restoration.
-
----
-
-## Output Files Reference
+## Output Files
 
 All outputs for a run are written under `results/<run_name>/`:
 
-### 1. Annotations (`results/<run_name>/annotations/`)
-
-- **`final_cleaned.gtf`**: Final Stage-2 refined annotation with `gene`, `transcript`, `exon`, verified `CDS`/`start_codon`/`stop_codon`, `five_prime_utr`/`three_prime_utr` features, preserved `gene_name`/biotypes/tags, and provenance attributes (`cleaner_origin`, `cleaner_edits`). Ready for direct input into `fastq2EZbakR`, `SnakeVerse`, Salmon, RSEM, or STAR.
-- **`stage0_reference.gtf`**: Normalized starting reference annotation.
-- **`stage1_candidate.gtf`**: Intermediate Stage-1 annotation (post-pruning in Route A, or post-StringTie3 + barrier merge + `catalog_gtf` rescue in Route B).
-- **`end_features.gtf`** *(when `end_calling` is active)*: Called `TSS` and `3UTR` peak intervals with summit positions and read support.
-
-### 2. Three-Stage `fastJCC` Reports (`results/<run_name>/jcc/`)
-
-- **`jcc_trajectory_overview.png`**: Four-panel diagnostic figure comparing Stage 0, Stage 1, and Stage 2:
-  - *Panel A*: Empirical CDF of cohort `systematic_jcc` across expressed spliced genes (leftward shift = better junction-quantification compatibility).
-  - *Panel B*: Counts of `CONSTITUTIVE_WARN`, `CONSTITUTIVE_FAIL`, and high novel-splice-leakage (`>= 15%`) genes at each stage.
-  - *Panel C*: Log-scale complementary CDF tail of unannotated splice-junction leakage (`weighted_novel_sj_frac`).
-  - *Panel D*: Per-gene Stage-1 vs. Stage-2 `systematic_jcc` scatter highlighting loci improved by closed-loop post-hoc surgery.
-- **`jcc_trajectory_summary.tsv`**: One summary row per stage (`stage0`, `stage1`, `stage2`) reporting total genes/transcripts, `median_systematic_jcc`, `mean_systematic_jcc`, `q90_systematic_jcc`, `median_jcc_opt`, `mean_novel_sj_frac`, `genes_novel_sj_ge_0.15`, and cohort status counts (`n_PASS`, `n_CONSTITUTIVE_WARN`, `n_CONSTITUTIVE_FAIL`, `n_CONDITION_SPECIFIC_FLAG`).
-- **`jcc_gene_trajectories.tsv`**: Wide per-gene table tracking `systematic_jcc`, `weighted_jcc_opt`, `weighted_novel_sj_frac`, `cohort_status`, and `delta_jcc` (`stage2 - stage0` and `stage2 - stage1`) for every spliced gene.
-- **`stage{0,1,2}/cohort.gene_jcc.tsv` & `samples/<sample>.*.tsv`**: Full `fastJCC` cohort and per-sample gene/junction/isoform-redistribution tables.
-
-### 3. Provenance & Audit Tables (`results/<run_name>/audit/`)
-
-- **`stage1_pruning_audit.tsv`**: Per-transcript Stage-1 retention/pruning decision and exact reason (`kept_expressed`, `pruned_unsupported_unique_sj`, `pruned_unique_exonic_below_intronic_eb`, `pruned_contained_subchain_of_<tx>`, `kept_unexpressed_canonical`, `pruned_unexpressed_noncanonical`).
-- **`stage1_merge_report.tsv`** *(Route B)*: Per-cluster native barrier-merge provenance (`guide_exact`, `catalog_promoted`, `novel_supported`, `vetoed_fusion_barrier`, `vetoed_cds_bridge`, `dropped_low_support`).
-- **`stage2_surgery_audit.tsv`**: Every locus evaluated by Stage-2 `fastJCC` surgery, listing applied operators (`defuse_readthrough`, `pelt_trim_3p`, `harmonize_3p`, `prune_ghost_tx`, `rescue_catalog_sj`), `local_jcc_before` vs. `local_jcc_after`, `novel_sj_before` vs. `novel_sj_after`, and whether the edit was `accepted` or `rolled_back_do_no_harm`.
-- **`end_peaks_called.tsv`** *(when `end_calling` is active)*: All called `TSS` and `CPAS` peaks with cluster bounds, summit/anchor coordinates, read support, condition usage fraction, PAS/promoter motif tier, and false-priming veto flags.
-
----
-
-## Testing
-
-Run the unit and end-to-end Snakemake integration test suite from the repository root:
-
-```bash
-PYTHONPATH=workflow pytest -v
-```
+- **`annotations/final_cleaned.gtf`**: Your final cleaned annotation—complete with `gene`, `transcript`, `exon`, verified `CDS`, and UTR features—ready for downstream tools such as `fastq2EZbakR`, Salmon, RSEM, or STAR.
+- **`annotations/stage0_reference.gtf` & `annotations/stage1_candidate.gtf`**: Normalized starting reference (`stage0`) and intermediate annotation after pruning or StringTie augmentation (`stage1`), saved so you can inspect changes at any locus in IGV.
+- **`annotations/end_features.gtf`** *(when 5'/3'-end calling is enabled)*: Called `TSS` and `3UTR` peak intervals with summit positions and read counts.
+- **`jcc/jcc_trajectory_overview.png`**: Four-panel diagnostic plot comparing Stage 0, Stage 1, and Stage 2 across your cohort (overall JCC distribution, counts of `WARN`/`FAIL` loci, unannotated splice-junction leakage, and per-gene before/after improvements from Stage-2 post-hoc refinement).
+- **`jcc/jcc_trajectory_summary.tsv` & `jcc/jcc_gene_trajectories.tsv`**: Cohort-wide summary metrics across all three stages and a per-gene table tracking how each spliced gene's JCC score and status (`PASS`, `CONSTITUTIVE_WARN`, `CONSTITUTIVE_FAIL`, `CONDITION_SPECIFIC_FLAG`) changed from Stage 0 to Stage 2.
+- **`jcc/stage{0,1,2}/`**: Full [`fastJCC`](https://github.com/isaacvock/fastJCC) cohort and per-sample gene/junction diagnostic tables for each stage.
+- **`audit/`**: Transparent per-transcript and per-gene logs recording why every change was made:
+  - `stage1_pruning_audit.tsv`: Which transcripts were kept or pruned in Stage 1 and why.
+  - `stage1_merge_report.tsv` *(`augment_reference`)*: How StringTie transcripts were merged, promoted from `catalog_gtf`, or filtered out.
+  - `stage2_surgery_audit.tsv`: Which post-hoc edits (UTR trimming, sibling UTR harmonization, ghost-isoform removal, readthrough splitting, or `catalog_gtf` splice rescue) were tested at each flagged gene and whether they improved JCC (`accepted`) or were reverted.
+  - `end_peaks_called.tsv` *(when 5'/3'-end calling is enabled)*: All called TSS and CPAS peaks, motif support, and internal-priming filter flags.
