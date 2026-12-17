@@ -1,0 +1,8 @@
+tool: orfanage
+binary: ""
+params:
+  mode: BEST
+  minlen: 90
+  non_aug: false
+  use_id: false
+extra: ""

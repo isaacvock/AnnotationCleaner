@@ -1,0 +1,6 @@
+name: annotcleaner-orfanage
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - orfanage >=1.2.0,<2
