@@ -12,3 +12,7 @@ dependencies:
   - pyfaidx >=0.8
   - pyyaml >=6.0
   - matplotlib-base >=3.8
+  - git
+  - pip
+  - pip:
+      - git+https://github.com/isaacvock/fastJCC.git

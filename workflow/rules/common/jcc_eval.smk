@@ -60,6 +60,8 @@ rule cached_stage_fastjcc_cohort:
     input:
         gtf=lambda wc: STAGE_GTF_MAP[wc.stage],
         fasta=FASTA_FILE,
+        bams=[f"{RESULTS_DIR}/cache/coord_bam/{sid}.bam" for sid in SHORT_RNA_IDS],
+        bais=[f"{RESULTS_DIR}/cache/coord_bam/{sid}.bam.bai" for sid in SHORT_RNA_IDS],
         sjs=[sample_sj_path(sid) for sid in SHORT_RNA_IDS],
         biases=[f"{RESULTS_DIR}/cache/bias_models/{sid}.bias_model.npz" for sid in SHORT_RNA_IDS],
         quants=lambda wc: [stage_quant_path(wc.stage, sid) for sid in SHORT_RNA_IDS]
@@ -82,6 +84,7 @@ rule cached_stage_fastjcc_cohort:
         cli=stage_annotcleaner_cli(),
         cfg=ACTIVE_CONFIGFILE,
         outdir=lambda wc: f"{RESULTS_DIR}/jcc/{wc.stage}",
+        coord_bam_dir=f"{RESULTS_DIR}/cache/coord_bam",
         manifest_rows=lambda wc: [
             "sample\tquant\tsj\tbias_model\tcondition",
             *[
@@ -108,6 +111,7 @@ rule cached_stage_fastjcc_cohort:
             --gtf {input.gtf:q} \
             --manifest {output.manifest:q} \
             --outdir {params.outdir:q} \
+            --coord-bam-dir {params.coord_bam_dir:q} \
             -t {threads} > {log:q} 2>&1
         """
 

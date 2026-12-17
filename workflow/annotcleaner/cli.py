@@ -262,9 +262,49 @@ def cmd_merge_assemblies(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_bias_model_compat(path: Path) -> FragmentBiasModel:
+    if hasattr(FragmentBiasModel, "load_npz"):
+        return FragmentBiasModel.load_npz(path)
+    import json
+    import numpy as np
+
+    with np.load(path, allow_pickle=False) as archive:
+        meta = json.loads(str(archive["meta"][0]))
+        return FragmentBiasModel(
+            library_type=str(meta["library_type"]),
+            is_paired=bool(meta["is_paired"]),
+            strand_specific=bool(meta["strand_specific"]),
+            min_frag_len=int(meta["min_frag_len"]),
+            max_frag_len=int(meta["max_frag_len"]),
+            mean_frag_len=float(meta["mean_frag_len"]),
+            log_fraglen_prob=np.array(archive["log_fraglen_prob"], dtype=np.float64),
+            read1_survival=np.array(archive["read1_survival"], dtype=np.float64),
+            read2_survival=np.array(archive["read2_survival"], dtype=np.float64),
+            vlmm_fivep_logratio=np.array(archive["vlmm_fivep_logratio"], dtype=np.float64),
+            vlmm_threep_logratio=np.array(archive["vlmm_threep_logratio"], dtype=np.float64),
+            gc_spline_grid=np.array(archive["gc_spline_grid"], dtype=np.float64),
+            relpos_spline_grid=np.array(archive["relpos_spline_grid"], dtype=np.float64),
+            spline_coefs=np.array(archive["spline_coefs"], dtype=np.float64),
+            train_tx_indices=np.array(archive["train_tx_indices"], dtype=np.int32),
+            n_train_fragments=int(meta["n_train_fragments"]),
+        )
+
+
 def cmd_jcc_eval(args: argparse.Namespace) -> int:
+    import inspect
+    from fastjcc.pipeline import analyze_cohort
+
     cfg, _, _ = _load_resolved_and_samples(args.configfile)
     j_cfg = module_config(cfg, "jcc_evaluation")
+    supports_cached_bias = "save_bias_dir" in inspect.signature(analyze_cohort).parameters
+
+    manifest_path = Path(args.manifest)
+    if not supports_cached_bias:
+        mdf = pd.read_csv(manifest_path, sep="\t")
+        if "bam" not in mdf.columns and args.coord_bam_dir:
+            cb_dir = Path(args.coord_bam_dir)
+            mdf["bam"] = [str(cb_dir / f"{sid}.bam") for sid in mdf["sample"]]
+            mdf.to_csv(manifest_path, sep="\t", index=False)
 
     cli_args = [
         "cohort",
@@ -273,7 +313,7 @@ def cmd_jcc_eval(args: argparse.Namespace) -> int:
         "--fasta",
         fasta_path(cfg),
         "--manifest",
-        str(args.manifest),
+        str(manifest_path),
         "-o",
         str(args.outdir),
         "--write-per-sample",
@@ -296,10 +336,35 @@ def cmd_jcc_eval(args: argparse.Namespace) -> int:
     ]
     if bool(j_cfg.get("plot", True)):
         cli_args.append("--plot")
-    if args.save_bias_dir:
+    if args.save_bias_dir and supports_cached_bias:
         cli_args.extend(["--save-bias-dir", str(args.save_bias_dir)])
 
-    return fastjcc_cli_main(cli_args)
+    rc = fastjcc_cli_main(cli_args)
+
+    if rc == 0 and args.save_bias_dir and not supports_cached_bias:
+        from fastjcc.annotation import load_annotation
+        from fastjcc.pipeline import analyze_sample
+
+        save_dir = Path(args.save_bias_dir)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        ann = load_annotation(args.gtf)
+        ann.load_sequences(fasta_path(cfg))
+        mdf = pd.read_csv(manifest_path, sep="\t")
+        for idx, row in enumerate(mdf.itertuples(index=False)):
+            _, b_mod = analyze_sample(
+                gtf=ann,
+                fasta=fasta_path(cfg),
+                bam=row.bam,
+                quant=row.quant,
+                sj=getattr(row, "sj", None),
+                sample_name=str(row.sample),
+                max_train_genes=int(j_cfg.get("max_train_genes", 200)),
+                threads=int(args.threads),
+                seed=int(cfg.get("seed", 42)) + idx,
+                verbose=False,
+            )
+            b_mod.save_npz(save_dir / f"{row.sample}.bias_model.npz")
+    return rc
 
 
 def cmd_jcc_surgery(args: argparse.Namespace) -> int:
@@ -314,7 +379,7 @@ def cmd_jcc_surgery(args: argparse.Namespace) -> int:
         sid = r["sample_id"]
         bp = bias_dir / f"{sid}.bias_model.npz"
         if bp.exists():
-            bias_models[sid] = FragmentBiasModel.load_npz(bp)
+            bias_models[sid] = _load_bias_model_compat(bp)
 
     jcc_dir = Path(args.stage1_jcc_dir)
     coh_df = pd.read_csv(jcc_dir / "cohort.gene_jcc.tsv", sep="\t")
@@ -455,6 +520,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_jcc.add_argument("--manifest", required=True)
     p_jcc.add_argument("--outdir", required=True)
     p_jcc.add_argument("--save-bias-dir", default=None)
+    p_jcc.add_argument("--coord-bam-dir", default=None)
     p_jcc.add_argument("-t", "--threads", type=int, default=4)
 
     p_srg = sub.add_parser("jcc-surgery")

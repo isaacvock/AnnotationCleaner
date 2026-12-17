@@ -4,44 +4,101 @@ on:
   push:
     branches:
       - main
-      - featurecount
-      - develop
+      - dev
   pull_request:
-    branches_ignore: []
 
 jobs:
-  formatting:
+  unit-tests:
+    name: Config, dry-run, and end-to-end workflow tests
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+
     steps:
-    - name: Checkout with submodules
-      uses: actions/checkout@v3
-      with:
-        submodules: recursive
-        fetch-depth: 0
-    - name: Formatting
-      uses: github/super-linter@v5
-      env:
-        VALIDATE_ALL_CODEBASE: false
-        DEFAULT_BRANCH: featurecount
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        VALIDATE_SNAKEMAKE_SNAKEFMT: true
-        
-  run-workflow:
-    runs-on: ubuntu-latest
-    needs:
-      - formatting
-    steps:
-    - name: Checkout repository
-      uses: actions/checkout@v3
-    - name: Test assembly
-      uses: ezherman/snakemake-github-action@b6bd319468ad9a049d37058554ebcd52eca38c92
-      with:
-        directory: .test
-        snakefile: workflow/Snakefile
-        args: "--configfile .test/configs/config.yaml --use-conda --show-failed-logs --cores 2 --conda-cleanup-pkgs cache --latency-wait 30"
-    - name: Test clean only
-      uses: ezherman/snakemake-github-action@b6bd319468ad9a049d37058554ebcd52eca38c92
-      with:
-        directory: .test
-        snakefile: workflow/Snakefile
-        args: "--configfile .test/configs/config_clean.yaml --use-conda --show-failed-logs --cores 2 --conda-cleanup-pkgs cache --latency-wait 30"
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Snakemake test environment
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: annotcleaner-ci
+          create-args: >-
+            python=3.12
+            snakemake
+            pyyaml
+            pytest
+            setuptools
+            numpy>=1.26
+            scipy>=1.11
+            pandas>=2.1
+            numba>=0.59
+            pysam>=0.22
+            pyfaidx>=0.8
+            matplotlib-base>=3.8
+            samtools>=1.18
+            stringtie>=3.0.3
+            salmon>=2.8.0
+            kallisto>=0.50
+            gffread
+            git
+            pip
+          condarc: |
+            channels:
+              - conda-forge
+              - bioconda
+            channel_priority: strict
+          cache-environment: true
+
+      - name: Install fastJCC
+        run: |
+          pip install --no-deps --no-build-isolation git+https://github.com/isaacvock/fastJCC.git
+
+      - name: Python syntax checks
+        run: |
+          python -m py_compile \
+            config/bin/cleanflow.py \
+            workflow/lib/config.py \
+            workflow/lib/samples.py \
+            workflow/lib/refs.py \
+            workflow/lib/params.py \
+            workflow/lib/validation.py \
+            workflow/annotcleaner/__init__.py \
+            workflow/annotcleaner/gtf_graph.py \
+            workflow/annotcleaner/bam_digest.py \
+            workflow/annotcleaner/intronic_eb.py \
+            workflow/annotcleaner/cds_restore.py \
+            workflow/annotcleaner/merge_engine.py \
+            workflow/annotcleaner/end_caller.py \
+            workflow/annotcleaner/end_attribution.py \
+            workflow/annotcleaner/prune_engine.py \
+            workflow/annotcleaner/jcc_surgery.py \
+            workflow/annotcleaner/reporting.py \
+            workflow/annotcleaner/cli.py
+
+      - name: Configuration helper smoke checks
+        run: |
+          python config/bin/cleanflow.py list routes
+          python config/bin/cleanflow.py list recipes --route prune_reference
+          python config/bin/cleanflow.py list recipes --route augment_reference
+          smoke_dir="$(mktemp -d)"
+          cp -a config workflow "$smoke_dir/"
+          cd "$smoke_dir"
+          for pair in \
+            "prune_reference:comprehensive_sr:s1" \
+            "prune_reference:comprehensive_with_ends:s2" \
+            "augment_reference:clean_sr:s3" \
+            "augment_reference:clean_lr_or_mix:s4" \
+            "augment_reference:clean_multimodal:s5"; do
+            IFS=":" read -r route recipe rname <<< "$pair"
+            python config/bin/cleanflow.py init-run \
+              --route "$route" \
+              --recipe "$recipe" \
+              --genome hg38 \
+              --run-name "$rname"
+            python config/bin/cleanflow.py explain
+          done
+
+      - name: Unit and live Snakemake end-to-end tests
+        run: |
+          PYTHONPATH=workflow pytest -v

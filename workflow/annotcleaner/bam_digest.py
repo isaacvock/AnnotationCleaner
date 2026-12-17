@@ -535,13 +535,13 @@ class SampleBamDigest:
         return expand_rle_to_dense_1b(rle[0], rle[1], rle[2], int(start_1b), int(end_1b))
 
     def write_sj_tsv(self, path: str | Path) -> None:
-        """Write 6-column SJ TSV (`chrom, start_1b, end_1b, strand, uniq, mm`) directly consumable by `fastJCC --sj`."""
+        """Write 9-column STAR-compatible SJ.out.tab table directly consumable by `fastJCC --sj`."""
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("w", encoding="utf-8", newline="\n") as fh:
             for (chrom, js, je, st), (u_cnt, m_cnt) in sorted(self.sj_table.items()):
-                st_out = st if st in ("+", "-") else "0"
-                fh.write(f"{chrom}\t{js}\t{je}\t{st_out}\t{u_cnt:.6g}\t{m_cnt:.6g}\n")
+                st_code = "1" if st == "+" else ("2" if st == "-" else "0")
+                fh.write(f"{chrom}\t{js}\t{je}\t{st_code}\t1\t0\t{u_cnt:.6g}\t{m_cnt:.6g}\t50\n")
 
     def save_npz(self, path: str | Path) -> None:
         p = Path(path)
