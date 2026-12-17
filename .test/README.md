@@ -1,29 +1,26 @@
-# AnnotationCleaner v2 Smoke Test Fixtures
+# AnnotationCleaner `chr21` Test Fixtures
 
-`.test/data/` contains lightweight `chr21` (`hg38`) STAR alignments (`WT_replicate_1.bam`, `WT_replicate_2.bam`, `WT_nos4U.bam`) and an example `chr21` GTF (`annotation/genome.gtf`).
+`.test/` contains real K562 `chr21` (`hg38`) fixtures matching `fastq2EZbakR`:
 
-## Automated End-to-End Test Suite
+- `.test/data/genome/genome.fasta`: `chr21` reference sequence.
+- `.test/data/annotation/genome.gtf`: Multi-isoform `chr21` annotation (173 genes, 287 transcripts).
+- `.test/data/annotation/genome_minimal.gtf`: Single-canonical-isoform `chr21` backbone (173 genes, 173 transcripts).
+- `.test/data/bams/WT_replicate_{1,2}.bam`, `WT_nos4U.bam`: Reverse-stranded paired-end K562 short-read RNA-seq BAMs.
+- `.test/data/bams/Muhar_3pseq_K562_{1,2}.bam`: Forward-stranded single-end K562 QuantSeq 3'-end BAMs.
+- `.test/configs/chr21_prune.yaml`: Route A (`prune_reference`) CI run config.
+- `.test/configs/chr21_augment_3p.yaml`: Route B (`augment_reference` + `catalog_gtf` + 3'-end CPAS calling) CI run config.
 
-Run the full unit and live Snakemake integration test suite (covering all 5 catalog recipes, Route A `prune_reference`, Route B `augment_reference`, StringTie3 assembly, barrier-protected merging, `catalog_gtf` ID/CDS rescue, 5'/3'-end calling, Salmon genome-BAM quantification, and 3-stage `fastJCC` closed-loop surgery):
+## Running the Test Suite
+
+Run all unit, synthetic, and `chr21` end-to-end Snakemake workflow tests:
 
 ```bash
 PYTHONPATH=workflow pytest -v
 ```
 
-## Manual Local `chr21` Smoke Run
-
-If you have an `hg38` reference FASTA locally:
+Or run a `chr21` test configuration directly via Snakemake:
 
 ```bash
-python config/bin/cleanflow.py init-run \
-  --route prune_reference \
-  --recipe comprehensive_sr \
-  --genome hg38 \
-  --run-name chr21_smoke
-
-# Set `fasta:` to your hg38 FASTA and `gtf: .test/data/annotation/genome.gtf`
-# in config/references/hg38.yaml, point config/samples/chr21_smoke.tsv at
-# .test/data/bams/WT_replicate_1.bam and WT_replicate_2.bam, then validate & run:
-python config/bin/cleanflow.py validate
-snakemake --cores 4 --software-deployment-method conda
+python config/bin/cleanflow.py validate --configfile .test/configs/chr21_prune.yaml
+snakemake --configfile .test/configs/chr21_prune.yaml --cores 4 --use-conda
 ```

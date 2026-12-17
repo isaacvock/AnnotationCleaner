@@ -1,0 +1,13 @@
+tool: salmon
+version: "1"
+
+params:
+  library_type: auto
+  seq_bias: true
+  gc_bias: true
+  pos_bias: true
+  use_em: false
+
+extra:
+  index: ""
+  quant: ""

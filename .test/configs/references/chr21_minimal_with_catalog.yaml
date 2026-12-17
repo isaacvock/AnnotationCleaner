@@ -1,0 +1,5 @@
+reference:
+  name: hg38_chr21
+  fasta: .test/data/genome/genome.fasta
+  gtf: .test/data/annotation/genome_minimal.gtf
+  catalog_gtf: .test/data/annotation/genome.gtf

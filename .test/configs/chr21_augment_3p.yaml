@@ -1,0 +1,2 @@
+# CI pointer config for Route B (augment_reference + catalog_gtf + QuantSeq 3'-seq) on chr21 K562 fixtures.
+run_config: .test/configs/runs/chr21_augment_3p.yaml
