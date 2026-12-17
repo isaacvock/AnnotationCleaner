@@ -41,7 +41,17 @@ def summarize_jcc_trajectory(
         labels_by_stage[skey] = slabel
 
         valid = df.dropna(subset=["systematic_jcc"])
-        nov = df["median_novel_sj_frac"].dropna() if "median_novel_sj_frac" in df.columns else pd.Series(dtype=float)
+        nov_col = (
+            "weighted_novel_sj_frac"
+            if "weighted_novel_sj_frac" in df.columns
+            else ("median_novel_sj_frac" if "median_novel_sj_frac" in df.columns else None)
+        )
+        opt_col = (
+            "weighted_jcc_opt"
+            if "weighted_jcc_opt" in df.columns
+            else ("median_jcc_opt" if "median_jcc_opt" in df.columns else None)
+        )
+        nov = df[nov_col].dropna() if nov_col else pd.Series(dtype=float)
         statuses = df["cohort_status"].value_counts().to_dict() if "cohort_status" in df.columns else {}
         n_g, n_tx = stage_gtf_counts.get(skey, (len(df), 0))
 
@@ -55,7 +65,7 @@ def summarize_jcc_trajectory(
                 "median_systematic_jcc": float(valid["systematic_jcc"].median()) if len(valid) else np.nan,
                 "mean_systematic_jcc": float(valid["systematic_jcc"].mean()) if len(valid) else np.nan,
                 "q90_systematic_jcc": float(valid["systematic_jcc"].quantile(0.90)) if len(valid) else np.nan,
-                "median_jcc_opt": float(valid["median_jcc_opt"].median()) if ("median_jcc_opt" in valid and len(valid)) else np.nan,
+                "median_jcc_opt": float(valid[opt_col].dropna().median()) if (opt_col and len(valid[opt_col].dropna())) else np.nan,
                 "mean_novel_sj_frac": float(nov.mean()) if len(nov) else np.nan,
                 "genes_novel_sj_ge_0.15": int((nov >= 0.15).sum()) if len(nov) else 0,
                 "n_PASS": int(statuses.get("PASS", 0)),
@@ -75,7 +85,17 @@ def summarize_jcc_trajectory(
         df = dfs_by_stage[skey]
         keep_cols = [
             c
-            for c in ("gene_id", "gene_name", "systematic_jcc", "median_jcc_opt", "median_novel_sj_frac", "cohort_status")
+            for c in (
+                "gene_id",
+                "gene_name",
+                "systematic_jcc",
+                "weighted_jcc_locus",
+                "weighted_jcc_opt",
+                "median_jcc_opt",
+                "weighted_novel_sj_frac",
+                "median_novel_sj_frac",
+                "cohort_status",
+            )
             if c in df.columns
         ]
         sub = df[keep_cols].copy()
@@ -178,12 +198,17 @@ def _plot_trajectory_figure(
     ax_bars.legend(frameon=True, fontsize=8.5)
     ax_bars.grid(axis="y", alpha=0.2)
 
-    # Panel C: Novel Splice-Site Leakage Tail (1 - ECDF of median_novel_sj_frac > 0)
+    # Panel C: Novel Splice-Site Leakage Tail (1 - ECDF of novel_sj_frac > 0)
     for skey, slabel, _ in stage_cohort_tsvs:
         df = dfs_by_stage[skey]
-        if "median_novel_sj_frac" not in df.columns:
+        ncol = (
+            "weighted_novel_sj_frac"
+            if "weighted_novel_sj_frac" in df.columns
+            else ("median_novel_sj_frac" if "median_novel_sj_frac" in df.columns else None)
+        )
+        if not ncol:
             continue
-        vals = np.sort(df["median_novel_sj_frac"].dropna().to_numpy())
+        vals = np.sort(df[ncol].dropna().to_numpy())
         if len(vals) == 0:
             continue
         ccdf = 1.0 - (np.arange(len(vals), dtype=np.float64) / float(len(vals)))

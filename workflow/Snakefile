@@ -1,64 +1,240 @@
-from snakemake.utils import min_version
+from pathlib import Path
+import importlib.util
+import sys
 
-##### set minimum snakemake version #####
+if Path("config/config.yaml").exists():
+    configfile: "config/config.yaml"
 
-min_version("6.4.1")
+if hasattr(workflow, "source_path"):
+    WORKFLOW_DIR = Path(workflow.source_path("Snakefile")).resolve().parent
+    _raw_workflow_file = lambda path: str(Path(workflow.source_path(path)).resolve())
+else:
+    WORKFLOW_DIR = Path("workflow").resolve()
+    _raw_workflow_file = lambda path: str((WORKFLOW_DIR / path).resolve())
+
+WORKFLOW_LIB_MODULES = [
+    ("annotcleaner_config", "lib/config.py"),
+    ("samples", "lib/samples.py"),
+    ("refs", "lib/refs.py"),
+    ("params", "lib/params.py"),
+    ("validation", "lib/validation.py"),
+]
+
+# Register every workflow asset at top-level Snakefile load time for Snakedeploy & cluster workers
+WORKFLOW_ASSETS = [
+    "envs/annotcleaner.yaml",
+    "envs/stringtie.yaml",
+    "envs/salmon.yaml",
+    "envs/kallisto.yaml",
+    "envs/samtools.yaml",
+    "rules/common/bam_prep.smk",
+    "rules/common/end_peaks.smk",
+    "rules/common/quantify.smk",
+    "rules/common/jcc_eval.smk",
+    "rules/routes/prune_reference.smk",
+    "rules/routes/augment_reference.smk",
+    "lib/__init__.py",
+    "lib/config.py",
+    "lib/samples.py",
+    "lib/refs.py",
+    "lib/params.py",
+    "lib/validation.py",
+    "annotcleaner/__init__.py",
+    "annotcleaner/gtf_graph.py",
+    "annotcleaner/bam_digest.py",
+    "annotcleaner/intronic_eb.py",
+    "annotcleaner/cds_restore.py",
+    "annotcleaner/merge_engine.py",
+    "annotcleaner/end_caller.py",
+    "annotcleaner/end_attribution.py",
+    "annotcleaner/prune_engine.py",
+    "annotcleaner/jcc_surgery.py",
+    "annotcleaner/reporting.py",
+    "annotcleaner/cli.py",
+]
+
+RESOLVED_WORKFLOW_FILES = {
+    rel_path: _raw_workflow_file(rel_path) for rel_path in WORKFLOW_ASSETS
+}
 
 
-##### setup config and necessary parameters #####
+def workflow_file(path: str) -> str:
+    if path in RESOLVED_WORKFLOW_FILES:
+        return RESOLVED_WORKFLOW_FILES[path]
+    return _raw_workflow_file(path)
 
 
-configfile: "config/config.yaml"
+def stage_annotcleaner_cli() -> str:
+    return RESOLVED_WORKFLOW_FILES["annotcleaner/cli.py"]
 
 
-##### setup report #####
+WORKFLOW_LIB_DIR = Path(workflow_file("lib/config.py")).parent
+if str(WORKFLOW_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKFLOW_LIB_DIR))
+
+for _mod_name, _mod_path in WORKFLOW_LIB_MODULES:
+    _src = workflow_file(_mod_path)
+    _spec = importlib.util.spec_from_file_location(_mod_name, _src)
+    if _spec is None or _spec.loader is None:
+        raise ImportError(f"Could not import workflow module {_mod_name} from {_src}")
+    _loaded = importlib.util.module_from_spec(_spec)
+    sys.modules[_mod_name] = _loaded
+    _spec.loader.exec_module(_loaded)
+
+annotcleaner_config = sys.modules["annotcleaner_config"]
+get_results_dir = annotcleaner_config.get_results_dir
+module_config = annotcleaner_config.module_config
+module_enabled = annotcleaner_config.module_enabled
+resolve_config_from_mapping = annotcleaner_config.resolve_config_from_mapping
+
+from params import (
+    render_salmon_quant_flags,
+    render_stringtie_assembly_args,
+    resource_value,
+    salmon_libtype_arg,
+    stringtie_binary,
+    tool_extra,
+    tool_profile,
+)
+from refs import catalog_gtf_path, fasta_path, genome_slug, primary_gtf_path
+from samples import (
+    end_3p_samples,
+    end_5p_samples,
+    load_samples,
+    long_rna_samples,
+    plan_stringtie_units,
+    sample_map,
+    short_rna_samples,
+)
+from validation import validate_resolved_config
+
+_SNK_CONFIGFILES = list(getattr(workflow, "configfiles", []) or [])
+_ACTIVE_POINTER = str(_SNK_CONFIGFILES[0]) if _SNK_CONFIGFILES else "config/config.yaml"
+
+RESOLVED_CONFIG = resolve_config_from_mapping(
+    config, configfile_label=_ACTIVE_POINTER
+)
+config.update(RESOLVED_CONFIG)
+
+RESULTS_DIR = get_results_dir(config)
+PROJECT_ROOT = config["_cleanflow"]["project_root"]
+ACTIVE_CONFIGFILE = config["_cleanflow"]["run_config"]
+ROUTE = str(config["route"])
+GENOME_SLUG = genome_slug(config)
+
+SAMPLES, SAMPLE_FIELDS = load_samples(config["samples"], PROJECT_ROOT)
+VALIDATION_ERRORS, VALIDATION_WARNINGS = validate_resolved_config(
+    config, SAMPLES, sample_fields=SAMPLE_FIELDS
+)
+if VALIDATION_ERRORS:
+    raise ValueError(
+        "AnnotationCleaner config validation failed:\n  - "
+        + "\n  - ".join(VALIDATION_ERRORS)
+    )
+for _w in VALIDATION_WARNINGS:
+    print(f"AnnotationCleaner warning: {_w}")
+
+SAMPLE_BY_ID = sample_map(SAMPLES)
+SHORT_RNA_ROWS = short_rna_samples(SAMPLES)
+LONG_RNA_ROWS = long_rna_samples(SAMPLES)
+END_5P_ROWS = end_5p_samples(SAMPLES)
+END_3P_ROWS = end_3p_samples(SAMPLES)
+
+SHORT_RNA_IDS = [r["sample_id"] for r in SHORT_RNA_ROWS]
+LONG_RNA_IDS = [r["sample_id"] for r in LONG_RNA_ROWS]
+END_5P_IDS = [r["sample_id"] for r in END_5P_ROWS]
+END_3P_IDS = [r["sample_id"] for r in END_3P_ROWS]
+
+FASTA_FILE = fasta_path(config)
+PRIMARY_GTF = primary_gtf_path(config)
+CATALOG_GTF = catalog_gtf_path(config)
+
+STAGE0_GTF = f"{RESULTS_DIR}/annotations/stage0_reference.gtf"
+STAGE1_GTF = f"{RESULTS_DIR}/annotations/stage1_candidate.gtf"
+STAGE2_GTF = f"{RESULTS_DIR}/annotations/final_cleaned.gtf"
+
+STAGE_GTF_MAP = {
+    "stage0": STAGE0_GTF,
+    "stage1": STAGE1_GTF,
+    "stage2": STAGE2_GTF,
+}
+
+QUANT_ENGINE = str(
+    module_config(config, "quantification").get("engine", "salmon_bam")
+).lower()
+
+END_USE_LR = bool(module_config(config, "end_calling").get("use_long_read_ends", True))
+END_DIGEST_SAMPLE_IDS = sorted(
+    set(END_5P_IDS) | set(END_3P_IDS) | (set(LONG_RNA_IDS) if END_USE_LR else set())
+)
+END_CALLING_ACTIVE = (
+    module_enabled(config, "end_calling") and len(END_DIGEST_SAMPLE_IDS) > 0
+)
+
+PEAKS_CATALOG_JSON = f"{RESULTS_DIR}/cache/ends/end_peaks_catalog.json"
+CALLED_ENDS_PTF = f"{RESULTS_DIR}/ends/called_ends.ptf"
+
+ASM_CFG = module_config(config, "assembly")
+ASSEMBLY_MODE = str(ASM_CFG.get("mode", "auto")).lower()
+USE_REFERENCE_GUIDE = bool(ASM_CFG.get("use_reference_guide", True))
+MERGER_CFG = ASM_CFG.get("merger") if isinstance(ASM_CFG.get("merger"), dict) else {}
+MERGER_ENGINE = str(MERGER_CFG.get("engine", "native")).lower()
+
+ALL_STRINGTIE_UNITS = plan_stringtie_units(config, SAMPLES)
+STRINGTIE_UNIT_BY_ID = {u["unit_id"]: u for u in ALL_STRINGTIE_UNITS}
+LR_PREGUIDE_UNITS = [u for u in ALL_STRINGTIE_UNITS if u["stage_pass"] == "lr_preguide"]
+PRIMARY_STRINGTIE_UNITS = [u for u in ALL_STRINGTIE_UNITS if u["stage_pass"] == "primary"]
 
 
-report: "report/workflow.rst"
+def rule_res(name: str, key: str, default: int) -> int:
+    return resource_value(config, name, key, default)
 
 
-##### setup singularity #####
+def stage_quant_path(stage: str, sample_id: str) -> str:
+    if QUANT_ENGINE == "kallisto":
+        return f"{RESULTS_DIR}/quant/{stage}/{sample_id}/abundance.tsv"
+    return f"{RESULTS_DIR}/quant/{stage}/{sample_id}/quant.sf"
 
 
-# this container defines the underlying OS for each job when using the workflow
-# with --use-conda --use-singularity
-container: "docker://continuumio/miniconda3"
+def sample_sj_path(sample_id: str) -> str:
+    explicit_sj = SAMPLE_BY_ID[sample_id].get("resolved_sj_tab", "")
+    if explicit_sj:
+        return explicit_sj
+    return f"{RESULTS_DIR}/cache/bam_digest/{sample_id}.sj.tsv"
 
 
-
-##### Check for potentially missing config parameters #####
-
-if "long_reads" not in config:
-    config["long_reads"] = []
-
-if "stringtie_longread_params" not in config:
-    config["stringtie_longread_params"] = ""
-
-if "stringtie_merge_longread_params" not in config:
-    config["stringtie_merge_longread_params"] = ""
-
-if "use_mix" not in config:
-    config["use_mix"] = False
-
-if "LRSR_pairs" not in config:
-    config["LRSR_pairs"] = {}
-
-if "LRonly_first" not in config:
-    config["LRonly_first"] = False
-
-##### load rules #####
-
-include: "rules/common.smk"
-include: "rules/clean_assemblies.smk"
-include: "rules/clean_ref.smk"
-include: "rules/score.smk"
-include: "rules/longread_assembly.smk"
-include: "rules/shortread_assembly.smk"
-include: "rules/mixed_assembly.smk"
-
-##### target rules #####
+PIPELINE_TARGETS = [
+    STAGE0_GTF,
+    STAGE1_GTF,
+    STAGE2_GTF,
+    f"{RESULTS_DIR}/audit/stage2_surgery_audit.tsv",
+    f"{RESULTS_DIR}/jcc/jcc_trajectory_summary.tsv",
+    f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
+    f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png",
+]
+if END_CALLING_ACTIVE:
+    PIPELINE_TARGETS.extend(
+        [
+            f"{RESULTS_DIR}/audit/end_peaks_called.tsv",
+            f"{RESULTS_DIR}/annotations/end_features.gtf",
+        ]
+    )
 
 
 rule all:
     input:
-        get_target_input(),
+        PIPELINE_TARGETS
+
+
+include: workflow_file("rules/common/bam_prep.smk")
+include: workflow_file("rules/common/end_peaks.smk")
+
+if ROUTE == "prune_reference":
+    include: workflow_file("rules/routes/prune_reference.smk")
+elif ROUTE == "augment_reference":
+    include: workflow_file("rules/routes/augment_reference.smk")
+else:
+    raise ValueError(f"Unsupported route: {ROUTE}")
+
+include: workflow_file("rules/common/quantify.smk")
+include: workflow_file("rules/common/jcc_eval.smk")

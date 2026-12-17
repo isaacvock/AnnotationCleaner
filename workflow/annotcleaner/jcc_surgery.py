@@ -549,8 +549,15 @@ def run_jcc_guided_posthoc_surgery(
                 continue
             grow = coh_by_gene.loc[gid]
             sys_jcc = float(grow.get("systematic_jcc", np.nan))
-            med_opt = float(grow.get("median_jcc_opt", np.nan))
-            nov_frac = float(grow.get("median_novel_sj_frac", 0.0) or 0.0)
+            if math.isnan(sys_jcc):
+                sys_jcc = float(grow.get("weighted_jcc_locus", np.nan))
+            med_opt = float(
+                grow.get("weighted_jcc_opt", grow.get("median_jcc_opt", np.nan))
+            )
+            raw_nov = grow.get(
+                "weighted_novel_sj_frac", grow.get("median_novel_sj_frac", 0.0)
+            )
+            nov_frac = 0.0 if pd.isna(raw_nov) else float(raw_nov)
             coh_status = str(grow.get("cohort_status", "PASS"))
             is_cond_spec = coh_status == "CONDITION_SPECIFIC_FLAG"
 
