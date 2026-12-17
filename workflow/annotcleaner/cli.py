@@ -46,9 +46,16 @@ from annotcleaner.merge_engine import merge_sample_assemblies
 from annotcleaner.prune_engine import prune_transcriptome_against_evidence
 from annotcleaner.reporting import summarize_jcc_trajectory
 from annotcleaner.structural_qc import classify_transcriptome_structure
-from config import module_config, module_enabled, resolve_config
 from params import effective_minimap2_preset
 from refs import catalog_gtf_path, fasta_path
+
+_cfg_spec = importlib.util.spec_from_file_location("annotcleaner_config", _LIB_DIR / "config.py")
+assert _cfg_spec is not None and _cfg_spec.loader is not None
+_cfg_mod = importlib.util.module_from_spec(_cfg_spec)
+_cfg_spec.loader.exec_module(_cfg_mod)
+module_config = _cfg_mod.module_config
+module_enabled = _cfg_mod.module_enabled
+resolve_config = _cfg_mod.resolve_config
 from samples import (
     end_3p_samples,
     end_5p_samples,
