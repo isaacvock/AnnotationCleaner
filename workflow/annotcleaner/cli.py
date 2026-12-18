@@ -89,32 +89,34 @@ def cmd_normalize_reference(args: argparse.Namespace) -> int:
 
 
 def cmd_gtf_to_junc_bed(args: argparse.Namespace) -> int:
-    """Export multi-exon transcripts in standard 12-column BED12 format for `minimap2 --junc-bed`."""
+    """Export deduplicated splice junctions as minimal 2-block BED12 records for `minimap2 --junc-bed`."""
     tg = load_gtf(args.gtf, drop_unstranded=True, min_spliced_length=1)
     out_p = Path(args.output)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    rows = []
+    seen_introns: set[tuple[str, int, int, str]] = set()
     for tx in tg.iter_transcripts():
-        if len(tx.exons) < 2:
+        exons = tx.exons
+        if len(exons) < 2:
             continue
-        c_start = tx.start - 1
-        c_end = tx.end
-        b_cnt = len(tx.exons)
-        b_sizes = ",".join(str(e - s + 1) for s, e in tx.exons)
-        b_starts = ",".join(str(s - tx.start) for s, e in tx.exons)
-        rows.append(
-            (
-                tx.chrom,
-                c_start,
-                c_end,
-                f"{tx.chrom}\t{c_start}\t{c_end}\t{tx.transcript_id}\t0\t{tx.strand}\t"
-                f"{c_start}\t{c_end}\t0\t{b_cnt}\t{b_sizes}\t{b_starts}\n",
-            )
-        )
-    rows.sort(key=lambda item: (item[0], item[1], item[2]))
+        chrom = tx.chrom
+        strand = tx.strand
+        for idx in range(len(exons) - 1):
+            intron_s0 = int(exons[idx][1])
+            intron_e0 = int(exons[idx + 1][0]) - 1
+            if intron_s0 < 1 or intron_e0 <= intron_s0:
+                continue
+            seen_introns.add((chrom, intron_s0, intron_e0, strand))
+
+    ordered = sorted(seen_introns)
     with out_p.open("w", encoding="utf-8", newline="\n") as fh:
-        for _, _, _, line in rows:
-            fh.write(line)
+        for idx, (chrom, intron_s0, intron_e0, strand) in enumerate(ordered, start=1):
+            c_start = intron_s0 - 1
+            c_end = intron_e0 + 1
+            b2_rel = intron_e0 - c_start
+            fh.write(
+                f"{chrom}\t{c_start}\t{c_end}\tjunc_{idx}\t0\t{strand}\t"
+                f"{c_start}\t{c_end}\t0\t2\t1,1\t0,{b2_rel}\n"
+            )
     return 0
 
 

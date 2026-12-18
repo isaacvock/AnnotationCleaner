@@ -116,7 +116,12 @@ rule build_sample_bam_digest:
         workflow_file("envs/annotcleaner.yaml")
     params:
         cli=stage_annotcleaner_cli(),
-        strand=lambda wc: SAMPLE_BY_ID[wc.sample]["strandedness"]
+        strand=lambda wc: SAMPLE_BY_ID[wc.sample]["strandedness"],
+        ends_arg=lambda wc: (
+            ""
+            if (END_CALLING_ACTIVE and wc.sample in END_DIGEST_SAMPLE_IDS)
+            else "--no-ends"
+        )
     shell:
         """
         set -euo pipefail
@@ -125,6 +130,7 @@ rule build_sample_bam_digest:
             --bam {input.bam:q} \
             --sample-id {wildcards.sample:q} \
             --strandedness {params.strand:q} \
+            {params.ends_arg} \
             --out-npz {output.npz:q} \
             --out-sj {output.sj:q} \
             -t {threads} > {log:q} 2>&1

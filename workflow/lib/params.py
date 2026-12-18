@@ -573,6 +573,9 @@ def render_minimap2_align_args(config: Mapping[str, Any], sample_row: dict[str, 
     max_intron = str(params.get("max_intron_len", "200k") or "").strip()
     if max_intron:
         args.extend(["-G", max_intron])
+    minibatch = str(params.get("minibatch_size", "1G") or "").strip()
+    if minibatch:
+        args.extend(["-K", minibatch])
     if alignment_splice_guide_enabled(config) and params.get("junc_bonus") is not None:
         args.extend(["--junc-bonus", str(int(params["junc_bonus"]))])
 

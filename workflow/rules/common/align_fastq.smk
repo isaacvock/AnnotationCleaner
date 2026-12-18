@@ -263,9 +263,8 @@ if LONG_ALIGN_IDS:
             """
             set -euo pipefail
             mkdir -p $(dirname {output.bam:q}) $(dirname {log:q})
-            sort_t=$(( {threads} > 4 ? 4 : 1 ))
-            map_t=$(( {threads} > sort_t ? {threads} - sort_t : 1 ))
-            minimap2 -t "$map_t" {params.align_args} {params.junc_arg} \
+            sort_t=$(( {threads} > 1 ? 2 : 1 ))
+            minimap2 -t {threads} {params.align_args} {params.junc_arg} \
                 {input.ref:q} {params.fq_args} 2> {log:q} \
                 | samtools sort -@ "$sort_t" -m {params.sort_mem} -o {output.bam:q} - >> {log:q} 2>&1
             samtools index -@ {threads} {output.bam:q} {output.bai:q} >> {log:q} 2>&1

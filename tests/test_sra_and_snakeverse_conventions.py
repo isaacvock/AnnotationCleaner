@@ -425,6 +425,12 @@ def test_snakemake_dryrun_multiunit_sra_and_cutadapt_dag(tmp_path: Path):
     )
     assert "full_catalog.gtf" in dry_cat.stdout
     assert "--twopassMode" in dry_cat.stdout and "Basic" in dry_cat.stdout
+    flat_cat = " ".join(dry_cat.stdout.split())
+    assert "-K 1G" in flat_cat
+    assert 'minimap2 -t "$map_t"' not in dry_cat.stdout
+    assert "--sample-id WT_sra --strandedness reverse --no-ends" in flat_cat
+    assert "--sample-id KO_fq --strandedness reverse --no-ends" in flat_cat
+    assert "--sample-id WT_lr_sra --strandedness forward --out-npz" in flat_cat
 
     # Override splice_guide_source: reference_gtf -> uses stage0_reference.gtf instead of full_catalog.gtf for junc-bed
     rcfg["modules"]["alignment"]["splice_guide_source"] = "reference_gtf"
