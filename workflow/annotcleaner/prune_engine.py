@@ -6,12 +6,17 @@ import collections
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+import numpy as np
 import pandas as pd
 import pyfaidx
 
-from .bam_digest import SampleBamDigest
+from .bam_digest import SampleBamDigest, query_rle_intervals_area
 from .gtf_graph import GeneLocus, TranscriptModel, TranscriptomeGTF
-from .intronic_eb import ExonBinSupportResult, evaluate_cohort_intronic_background
+from .intronic_eb import (
+    ExonBinSupportResult,
+    _disjoin_gene_exons,
+    evaluate_cohort_intronic_background,
+)
 from .structural_qc import ReferenceSpliceIndex, screen_novel_transcript_splice_artifacts
 
 
@@ -102,6 +107,60 @@ def _trim_tx_against_bin_support(
     return updated, trim_5p, trim_3p
 
 
+def _augment_gene_bins_with_long_reads(
+    gtf: TranscriptomeGTF,
+    gene_bins: Dict[str, List[Tuple[int, int, int, frozenset[str], bool]]],
+    long_digests: Sequence[SampleBamDigest],
+    exon_bin_size_bp: int,
+    coverage_floor: float,
+) -> Dict[str, List[Tuple[int, int, int, frozenset[str], bool]]]:
+    """Upgrade per-bin support flags where long-read coverage depth reaches `coverage_floor`."""
+    if not long_digests or gtf.n_genes == 0:
+        return gene_bins
+
+    records: List[Tuple[str, str, str, int, int, int, frozenset[str], bool]] = []
+    for gid, gloc in gtf.genes.items():
+        existing = gene_bins.get(gid)
+        if existing:
+            for b_i, bs, be, tx_set, is_sup in existing:
+                records.append((gid, gloc.chrom, gloc.strand, bs, be, b_i, tx_set, is_sup))
+        else:
+            for b_i, (bs, be, tx_tup) in enumerate(_disjoin_gene_exons(gloc, exon_bin_size_bp)):
+                records.append((gid, gloc.chrom, gloc.strand, bs, be, b_i, frozenset(tx_tup), False))
+
+    if not records:
+        return gene_bins
+
+    n_rec = len(records)
+    starts_0 = np.array([r[3] - 1 for r in records], dtype=np.int32)
+    ends_0 = np.array([r[4] for r in records], dtype=np.int32)
+    widths = (ends_0 - starts_0).astype(np.float64)
+    by_cs: Dict[Tuple[str, str], List[int]] = collections.defaultdict(list)
+    for idx, r in enumerate(records):
+        by_cs[(r[1], r[2])].append(idx)
+
+    max_lr_reads = np.zeros(n_rec, dtype=np.float64)
+    for dig in long_digests:
+        rlen = max(1.0, float(dig.mean_read_length))
+        for cs, idxs in by_cs.items():
+            rle = dig.rle_by_cs.get(cs)
+            if rle is None:
+                continue
+            idx_arr = np.asarray(idxs, dtype=np.int32)
+            areas = query_rle_intervals_area(
+                rle[0], rle[1], rle[2], rle[3], starts_0[idx_arr], ends_0[idx_arr]
+            )
+            eff_span = np.maximum(1.0, np.minimum(widths[idx_arr], rlen))
+            counts = areas / eff_span
+            max_lr_reads[idx_arr] = np.maximum(max_lr_reads[idx_arr], counts)
+
+    augmented: Dict[str, List[Tuple[int, int, int, frozenset[str], bool]]] = collections.defaultdict(list)
+    floor = float(coverage_floor)
+    for idx, (gid, _, _, bs, be, b_i, tx_set, is_sup) in enumerate(records):
+        augmented[gid].append((b_i, bs, be, tx_set, bool(is_sup or (max_lr_reads[idx] >= floor))))
+    return dict(augmented)
+
+
 def prune_transcriptome_against_evidence(
     gtf: TranscriptomeGTF,
     digests: Sequence[SampleBamDigest],
@@ -127,6 +186,8 @@ def prune_transcriptome_against_evidence(
     filter_novel_splice_artifacts: bool = True,
     min_novel_intron_bp: int = 25,
     min_short_read_sj_rescue: int = 3,
+    long_digests: Sequence[SampleBamDigest] = (),
+    out_active_gene_ids: Optional[Set[str]] = None,
 ) -> Tuple[TranscriptomeGTF, pd.DataFrame, ExonBinSupportResult]:
     """Prune unsupported isoforms and trim pre-mRNA terminal overhangs across a multi-sample cohort."""
     if eb_result is None:
@@ -145,10 +206,20 @@ def prune_transcriptome_against_evidence(
             min_condition_replicate_frac=min_condition_replicate_frac,
         )
 
-    # Aggregate max single-sample unique and unique+mm spliced reads per intron
+    eff_gene_bins = _augment_gene_bins_with_long_reads(
+        gtf=gtf,
+        gene_bins=eb_result.gene_bins,
+        long_digests=long_digests,
+        exon_bin_size_bp=exon_bin_size_bp,
+        coverage_floor=coverage_floor,
+    )
+
+    # Aggregate max single-sample unique (short-read) and unique+mm spliced reads per intron across SR + LR
     sj_uniq_max_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
     sj_max_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
     sj_sum_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
+    lr_sj_sum_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
+
     for dig in digests:
         for (chrom, js, je, st), (u_cnt, m_cnt) in dig.sj_table.items():
             tot = u_cnt + 0.5 * m_cnt
@@ -167,6 +238,31 @@ def prune_transcriptome_against_evidence(
                     if tot > sj_max_by_intron[k]:
                         sj_max_by_intron[k] = tot
                     sj_sum_by_intron[k] += tot
+
+    for dig in long_digests:
+        for (chrom, js, je, st), (u_cnt, m_cnt) in dig.sj_table.items():
+            tot = u_cnt + 0.5 * m_cnt
+            if st in ("+", "-"):
+                k = (chrom, js, je, st)
+                if tot > sj_max_by_intron[k]:
+                    sj_max_by_intron[k] = tot
+                sj_sum_by_intron[k] += tot
+                lr_sj_sum_by_intron[k] += tot
+            else:
+                for s_char in ("+", "-"):
+                    k = (chrom, js, je, s_char)
+                    if tot > sj_max_by_intron[k]:
+                        sj_max_by_intron[k] = tot
+                    sj_sum_by_intron[k] += tot
+                    lr_sj_sum_by_intron[k] += tot
+
+    def _tx_has_lr_chain_support(t: TranscriptModel) -> bool:
+        if not long_digests or not t.is_multi_exon:
+            return False
+        vals = [lr_sj_sum_by_intron.get((t.chrom, js, je, t.strand), 0.0) for js, je in t.introns]
+        if not all(v >= 1.0 for v in vals):
+            return False
+        return len(t.introns) >= 2 or sum(vals) >= float(min_unique_sj_reads)
 
     ref_splice_idx = (
         ReferenceSpliceIndex.build(reference_gtf, catalog_gtf)
@@ -206,7 +302,7 @@ def prune_transcriptome_against_evidence(
     audit_rows: List[Dict[str, object]] = []
 
     for gid, gloc in gtf.genes.items():
-        gbins = eb_result.gene_bins.get(gid, [])
+        gbins = eff_gene_bins.get(gid, [])
         has_supported_bin = any(b[4] for b in gbins)
 
         gene_introns: Set[Tuple[int, int]] = {
@@ -216,7 +312,12 @@ def prune_transcriptome_against_evidence(
             sj_sum_by_intron.get((gloc.chrom, js, je, gloc.strand), 0.0)
             for js, je in gene_introns
         )
-        is_expressed = has_supported_bin or (gene_total_sj >= float(min_unique_sj_reads))
+        has_lr_chain_tx = any(_tx_has_lr_chain_support(tx) for tx in gloc.transcripts)
+        is_expressed = (
+            has_supported_bin
+            or (gene_total_sj >= float(min_unique_sj_reads))
+            or has_lr_chain_tx
+        )
 
         if not is_expressed:
             pol = unexpressed_genes.strip().lower()
@@ -260,6 +361,9 @@ def prune_transcriptome_against_evidence(
             )
             continue
 
+        if out_active_gene_ids is not None:
+            out_active_gene_ids.add(gid)
+
         # Map each transcript to its ordered bins `(bs, be, is_supported)`
         bins_for_tx: Dict[str, List[Tuple[int, int, bool]]] = collections.defaultdict(list)
         # Also detect retained-intron bins (a bin included in tx A that overlaps an intron of sibling tx B)
@@ -282,6 +386,8 @@ def prune_transcriptome_against_evidence(
                     all_sj_ok = 0
                 if mx < min_sj:
                     min_sj = mx
+            if _tx_has_lr_chain_support(t):
+                all_sj_ok = 1
             sup_bp = sum(be - bs + 1 for bs, be, sup in bins_for_tx.get(t.transcript_id, ()) if sup)
             return (all_sj_ok, min_sj, sup_bp, t.canonical_priority_key())
 
@@ -290,9 +396,12 @@ def prune_transcriptome_against_evidence(
             gene_total_sj >= float(min_gene_sj_for_unique_prune)
             and any(
                 tx.is_multi_exon
-                and all(
-                    sj_max_by_intron.get((tx.chrom, js, je, tx.strand), 0.0) >= min_unique_sj_reads
-                    for js, je in tx.introns
+                and (
+                    _tx_has_lr_chain_support(tx)
+                    or all(
+                        sj_max_by_intron.get((tx.chrom, js, je, tx.strand), 0.0) >= min_unique_sj_reads
+                        for js, je in tx.introns
+                    )
                 )
                 for tx in gloc.transcripts
             )
@@ -320,8 +429,10 @@ def prune_transcriptome_against_evidence(
                 )
                 continue
 
+            lr_chain_ok = _tx_has_lr_chain_support(tx)
+
             # 1. Splice-junction support gate
-            if tx.is_multi_exon and has_well_spliced_sibling:
+            if tx.is_multi_exon and has_well_spliced_sibling and not lr_chain_ok:
                 unsupported_sj = any(
                     sj_max_by_intron.get((tx.chrom, js, je, tx.strand), 0.0) < min_unique_sj_reads
                     for js, je in tx.introns
@@ -341,7 +452,11 @@ def prune_transcriptome_against_evidence(
 
             # 2. Unsupported internal / retained-intron exonic region gate
             tbins = bins_for_tx.get(tx.transcript_id, [])
-            if tbins and not any(b[2] for b in tbins):
+            is_ri_candidate = (
+                tx.transcript_biotype == "retained_intron"
+                or bool(ri_bins_for_tx.get(tx.transcript_id))
+            )
+            if tbins and not any(b[2] for b in tbins) and not (lr_chain_ok and not is_ri_candidate):
                 audit_rows.append(
                     {
                         "gene_id": gid,
@@ -356,7 +471,7 @@ def prune_transcriptome_against_evidence(
 
             # Check retained-intron bins or internal bins between first and last splice sites
             has_bad_internal = False
-            if tx.transcript_biotype == "retained_intron" or ri_bins_for_tx.get(tx.transcript_id):
+            if is_ri_candidate:
                 ri_list = ri_bins_for_tx.get(tx.transcript_id, [])
                 # If >= 50% of the retained-intron bases fail intronic background, it's pre-mRNA noise!
                 bad_ri_bp = sum(be - bs + 1 for bs, be, sup in ri_list if not sup)
@@ -364,7 +479,7 @@ def prune_transcriptome_against_evidence(
                 if tot_ri_bp >= 40 and bad_ri_bp >= 0.5 * tot_ri_bp:
                     has_bad_internal = True
 
-            if not has_bad_internal and len(tx.exons) >= 3:
+            if not has_bad_internal and not lr_chain_ok and len(tx.exons) >= 3:
                 # Internal exons (excluding first and last genomic exon)
                 int_min = tx.exons[1][0]
                 int_max = tx.exons[-2][1]

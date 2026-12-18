@@ -11,3 +11,4 @@ required_top_level:
 allowed_routes:
   - prune_reference
   - augment_reference
+  - prune_then_augment

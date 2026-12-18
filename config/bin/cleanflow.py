@@ -63,7 +63,7 @@ ADAPTER_TOOL_KEYS = {
     "cutadapt": {"adapter_r1", "adapter_r2", "front_r1", "front_r2"},
 }
 
-ALLOWED_ROUTES = {"prune_reference", "augment_reference"}
+ALLOWED_ROUTES = {"prune_reference", "augment_reference", "prune_then_augment"}
 ALLOWED_ROLES = {"short_rna", "long_rna", "end_5p", "end_3p"}
 ALLOWED_STRANDS = {"reverse", "forward", "unstranded", "auto"}
 ALLOWED_QUANT_ENGINES = {"salmon_bam", "salmon_fastq", "kallisto"}
@@ -707,7 +707,10 @@ def required_tools(config: Mapping[str, Any], samples: list[dict[str, str]]) -> 
         tools.add("minimap2")
     if _has_isoseq_preprocess_samples(samples):
         tools.add("isoseq")
-    if module_enabled(config, "assembly") or config.get("route") == "augment_reference":
+    if module_enabled(config, "assembly") or config.get("route") in {
+        "augment_reference",
+        "prune_then_augment",
+    }:
         tools.add("stringtie")
     if module_enabled(config, "quantification"):
         eng = str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
@@ -1049,8 +1052,10 @@ def validate_resolved_config(
                         f"short_rna sample '{sr['sample_id']}' requires fastq_1 or sra_id when quantification.engine is '{q_eng}'"
                     )
 
-    if route == "prune_reference" and not module_enabled(config, "pruning"):
-        errors.append("Route 'prune_reference' requires modules.pruning.enabled: true")
+    if route in {"prune_reference", "prune_then_augment"} and not module_enabled(
+        config, "pruning"
+    ):
+        errors.append(f"Route '{route}' requires modules.pruning.enabled: true")
 
     if module_enabled(config, "pruning"):
         unexp = str(
@@ -1061,10 +1066,10 @@ def validate_resolved_config(
                 f"pruning.unexpressed_genes must be one of {sorted(ALLOWED_UNEXPRESSED_POLICIES)}, got '{unexp}'"
             )
 
-    if route == "augment_reference":
+    if route in {"augment_reference", "prune_then_augment"}:
         if not module_enabled(config, "assembly"):
             errors.append(
-                "Route 'augment_reference' requires modules.assembly.enabled: true"
+                f"Route '{route}' requires modules.assembly.enabled: true"
             )
         else:
             asm = _mod(config, "assembly")
@@ -1089,6 +1094,12 @@ def validate_resolved_config(
                 errors.append(
                     f"assembly.merger.engine must be one of {sorted(ALLOWED_MERGER_ENGINES)}, got '{m_eng}'"
                 )
+
+    jcc_cfg = _mod(config, "jcc_evaluation")
+    if "score_pruned_stage" in jcc_cfg and not isinstance(
+        jcc_cfg.get("score_pruned_stage"), bool
+    ):
+        errors.append("jcc_evaluation.score_pruned_stage must be true or false")
 
     aln_cfg = _mod(config, "alignment")
     if aln_cfg:
@@ -1600,7 +1611,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--route", default=None, help="Route name when listing recipes.")
 
     p_init = sub.add_parser("init-run", help="Materialize editable files for a new run.")
-    p_init.add_argument("--route", required=True, help="Cleaning route (prune_reference or augment_reference).")
+    p_init.add_argument(
+        "--route",
+        required=True,
+        help="Cleaning route (prune_reference, augment_reference, or prune_then_augment).",
+    )
     p_init.add_argument("--recipe", required=True, help="Recipe name within the route.")
     p_init.add_argument("--genome", required=True, help="Reference genome slug (e.g. hg38).")
     p_init.add_argument("--run-name", required=True, help="Unique name for this run.")

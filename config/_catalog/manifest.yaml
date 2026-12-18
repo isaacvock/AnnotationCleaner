@@ -53,3 +53,32 @@ routes:
         description: "Full multimodal augmentation combining clean guide, short/long RNA-seq StringTie3, 5'-TSS/3'-CPAS end calling, catalog_gtf CDS rescue, and fastJCC surgery."
         run_template: recipes/augment_clean_multimodal.yaml
         sample_template: samples/multimodal_sr_lr_ends.tsv
+
+  prune_then_augment:
+    description: "Route C: Prune unsupported isoforms from a comprehensive reference (e.g., full GENCODE), then use the expressed pruned annotation to guide StringTie3 augmentation, catalog ID/CDS promotion, and fastJCC surgery."
+    toolbox:
+      - fastp
+      - cutadapt
+      - sra_tools
+      - isoseq
+      - star
+      - minimap2
+      - samtools
+      - stringtie
+      - salmon
+      - kallisto
+      - orfanage
+      - td2
+    recipes:
+      prune_augment_sr:
+        description: "Prune comprehensive reference with short-read RNA-seq, augment expressed loci with StringTie3, and refine with fastJCC."
+        run_template: recipes/prune_augment_sr.yaml
+        sample_template: samples/short_read_only.tsv
+      prune_augment_lr_or_mix:
+        description: "Prune comprehensive reference with pooled short/long evidence, augment with long-read (-L) and/or paired (--mix) StringTie3, and refine with fastJCC."
+        run_template: recipes/prune_augment_lr_or_mix.yaml
+        sample_template: samples/multimodal_sr_lr_ends.tsv
+      prune_augment_multimodal:
+        description: "Prune comprehensive reference, then run full multimodal StringTie3 augmentation with short/long RNA-seq, 5'-TSS/3'-CPAS end calling, and fastJCC surgery."
+        run_template: recipes/prune_augment_multimodal.yaml
+        sample_template: samples/multimodal_sr_lr_ends.tsv

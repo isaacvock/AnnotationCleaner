@@ -88,6 +88,7 @@ jobs:
           python config/bin/cleanflow.py list routes
           python config/bin/cleanflow.py list recipes --route prune_reference
           python config/bin/cleanflow.py list recipes --route augment_reference
+          python config/bin/cleanflow.py list recipes --route prune_then_augment
           python config/bin/cleanflow.py explain --configfile .test/configs/chr21_prune.yaml
           python config/bin/cleanflow.py validate --configfile .test/configs/chr21_prune.yaml
           python config/bin/cleanflow.py explain --configfile .test/configs/chr21_augment_3p.yaml
@@ -102,7 +103,10 @@ jobs:
             "prune_reference:comprehensive_with_ends:s2" \
             "augment_reference:clean_sr:s3" \
             "augment_reference:clean_lr_or_mix:s4" \
-            "augment_reference:clean_multimodal:s5"; do
+            "augment_reference:clean_multimodal:s5" \
+            "prune_then_augment:prune_augment_sr:s6" \
+            "prune_then_augment:prune_augment_lr_or_mix:s7" \
+            "prune_then_augment:prune_augment_multimodal:s8"; do
             IFS=":" read -r route recipe rname <<< "$pair"
             python config/bin/cleanflow.py init-run \
               --route "$route" \

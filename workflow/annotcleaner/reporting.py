@@ -13,9 +13,10 @@ import pandas as pd
 
 
 STAGE_COLORS = {
-    "stage0": "#64748B",  # Slate baseline
-    "stage1": "#D97706",  # Amber intermediate (pruned or StringTie augmented)
-    "stage2": "#059669",  # Emerald final JCC-refined
+    "stage0": "#64748B",   # Slate baseline
+    "stage1a": "#2563EB",  # Royal blue intermediate pruned guide (Route C 4-stage)
+    "stage1": "#D97706",   # Amber intermediate (pruned or StringTie augmented)
+    "stage2": "#059669",   # Emerald final JCC-refined
 }
 
 
@@ -115,6 +116,14 @@ def summarize_jcc_trajectory(
         if "systematic_jcc_stage0" in merged_gene_df.columns and "systematic_jcc_stage2" in merged_gene_df.columns:
             merged_gene_df["delta_jcc_stage2_minus_stage0"] = (
                 merged_gene_df["systematic_jcc_stage2"] - merged_gene_df["systematic_jcc_stage0"]
+            )
+        if "systematic_jcc_stage0" in merged_gene_df.columns and "systematic_jcc_stage1a" in merged_gene_df.columns:
+            merged_gene_df["delta_jcc_stage1a_minus_stage0"] = (
+                merged_gene_df["systematic_jcc_stage1a"] - merged_gene_df["systematic_jcc_stage0"]
+            )
+        if "systematic_jcc_stage1a" in merged_gene_df.columns and "systematic_jcc_stage1" in merged_gene_df.columns:
+            merged_gene_df["delta_jcc_stage1_minus_stage1a"] = (
+                merged_gene_df["systematic_jcc_stage1"] - merged_gene_df["systematic_jcc_stage1a"]
             )
         if "systematic_jcc_stage1" in merged_gene_df.columns and "systematic_jcc_stage2" in merged_gene_df.columns:
             merged_gene_df["delta_jcc_stage2_minus_stage1"] = (

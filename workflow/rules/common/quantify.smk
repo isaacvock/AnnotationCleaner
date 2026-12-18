@@ -9,7 +9,7 @@ if QUANT_ENGINE == "salmon_bam":
         output:
             quant=f"{RESULTS_DIR}/quant/{{stage}}/{{sample}}/quant.sf"
         wildcard_constraints:
-            stage="stage0|stage1|stage2",
+            stage="stage0|stage1a|stage1|stage2",
             sample="[^/]+"
         log:
             f"{RESULTS_DIR}/logs/quant/{{stage}}.{{sample}}.salmon_bam.log"
@@ -47,7 +47,7 @@ elif QUANT_ENGINE == "salmon_fastq":
             tx_fa=temp(f"{RESULTS_DIR}/cache/salmon_idx/{{stage}}/transcripts.fa"),
             idx_dir=temp(directory(f"{RESULTS_DIR}/cache/salmon_idx/{{stage}}/index"))
         wildcard_constraints:
-            stage="stage0|stage1|stage2"
+            stage="stage0|stage1a|stage1|stage2"
         log:
             f"{RESULTS_DIR}/logs/quant/{{stage}}.salmon_index.log"
         threads:
@@ -75,7 +75,7 @@ elif QUANT_ENGINE == "salmon_fastq":
         output:
             quant=f"{RESULTS_DIR}/quant/{{stage}}/{{sample}}/quant.sf"
         wildcard_constraints:
-            stage="stage0|stage1|stage2",
+            stage="stage0|stage1a|stage1|stage2",
             sample="[^/]+"
         log:
             f"{RESULTS_DIR}/logs/quant/{{stage}}.{{sample}}.salmon_fastq.log"
@@ -115,7 +115,7 @@ elif QUANT_ENGINE == "kallisto":
             tx_fa=temp(f"{RESULTS_DIR}/cache/kallisto_idx/{{stage}}/transcripts.fa"),
             idx=temp(f"{RESULTS_DIR}/cache/kallisto_idx/{{stage}}/transcripts.kidx")
         wildcard_constraints:
-            stage="stage0|stage1|stage2"
+            stage="stage0|stage1a|stage1|stage2"
         log:
             f"{RESULTS_DIR}/logs/quant/{{stage}}.kallisto_index.log"
         threads:
@@ -143,7 +143,7 @@ elif QUANT_ENGINE == "kallisto":
         output:
             quant=f"{RESULTS_DIR}/quant/{{stage}}/{{sample}}/abundance.tsv"
         wildcard_constraints:
-            stage="stage0|stage1|stage2",
+            stage="stage0|stage1a|stage1|stage2",
             sample="[^/]+"
         log:
             f"{RESULTS_DIR}/logs/quant/{{stage}}.{{sample}}.kallisto.log"

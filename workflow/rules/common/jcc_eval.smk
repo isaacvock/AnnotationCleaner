@@ -70,7 +70,7 @@ rule cached_stage_fastjcc_cohort:
         cohort_gene=f"{RESULTS_DIR}/jcc/{{stage}}/cohort.gene_jcc.tsv",
         cohort_qc=f"{RESULTS_DIR}/jcc/{{stage}}/cohort.sample_qc.tsv"
     wildcard_constraints:
-        stage="stage1|stage2"
+        stage="stage1a|stage1|stage2"
     log:
         f"{RESULTS_DIR}/logs/jcc/{{stage}}_fastjcc.log"
     threads:
@@ -120,7 +120,7 @@ if CDS_ENGINE == "native":
     rule stage2_jcc_posthoc_surgery:
         input:
             gtf=STAGE1_GTF,
-            guide=STAGE0_GTF,
+            guide=MERGE_BACKBONE_GTF,
             fasta=FASTA_FILE,
             stage1_jcc=f"{RESULTS_DIR}/jcc/stage1/cohort.gene_jcc.tsv",
             digests=[f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz" for sid in SHORT_RNA_IDS],
@@ -178,7 +178,7 @@ else:
     rule stage2_jcc_posthoc_surgery:
         input:
             gtf=STAGE1_GTF,
-            guide=STAGE0_GTF,
+            guide=MERGE_BACKBONE_GTF,
             fasta=FASTA_FILE,
             stage1_jcc=f"{RESULTS_DIR}/jcc/stage1/cohort.gene_jcc.tsv",
             digests=[f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz" for sid in SHORT_RNA_IDS],
@@ -276,7 +276,7 @@ else:
         rule stage2_prepare_td2_after_orfanage:
             input:
                 gtf=_STAGE2_POST_SURGERY_GTF,
-                guide=STAGE0_GTF,
+                guide=MERGE_BACKBONE_GTF,
                 orfanage_gtf=_STAGE2_ORF_OUT_GTF,
                 fasta=FASTA_FILE
             output:
@@ -357,7 +357,7 @@ else:
     rule stage2_finalize_external_cds_and_qc:
         input:
             gtf=_STAGE2_POST_SURGERY_GTF,
-            guide=STAGE0_GTF,
+            guide=MERGE_BACKBONE_GTF,
             fasta=FASTA_FILE,
             digests=[f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz" for sid in SHORT_RNA_IDS],
             peaks=([PEAKS_CATALOG_JSON] if END_CALLING_ACTIVE else []),
@@ -412,6 +412,8 @@ rule compile_jcc_trajectory_report:
     input:
         g0=STAGE0_GTF,
         j0=f"{RESULTS_DIR}/jcc/stage0/cohort.gene_jcc.tsv",
+        g1a=([STAGE1A_PRUNED_GTF] if SCORE_PRUNED_STAGE_JCC else []),
+        j1a=([f"{RESULTS_DIR}/jcc/stage1a/cohort.gene_jcc.tsv"] if SCORE_PRUNED_STAGE_JCC else []),
         g1=STAGE1_GTF,
         j1=f"{RESULTS_DIR}/jcc/stage1/cohort.gene_jcc.tsv",
         g2=STAGE2_GTF,
@@ -430,7 +432,12 @@ rule compile_jcc_trajectory_report:
         workflow_file("envs/annotcleaner.yaml")
     params:
         cli=stage_annotcleaner_cli(),
-        route=ROUTE
+        route=ROUTE,
+        stage1a_args=(
+            f"--stage1a-gtf '{STAGE1A_PRUNED_GTF}' --stage1a-jcc '{RESULTS_DIR}/jcc/stage1a/cohort.gene_jcc.tsv'"
+            if SCORE_PRUNED_STAGE_JCC
+            else ""
+        )
     shell:
         """
         set -euo pipefail
@@ -438,6 +445,7 @@ rule compile_jcc_trajectory_report:
         python {params.cli:q} report-trajectory \
             --stage0-gtf {input.g0:q} \
             --stage0-jcc {input.j0:q} \
+            {params.stage1a_args} \
             --stage1-gtf {input.g1:q} \
             --stage1-jcc {input.j1:q} \
             --stage2-gtf {input.g2:q} \

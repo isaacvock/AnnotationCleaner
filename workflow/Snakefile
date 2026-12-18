@@ -51,6 +51,7 @@ WORKFLOW_ASSETS = [
     "rules/common/jcc_eval.smk",
     "rules/routes/prune_reference.smk",
     "rules/routes/augment_reference.smk",
+    "rules/routes/prune_then_augment.smk",
     "lib/__init__.py",
     "lib/config.py",
     "lib/samples.py",
@@ -229,20 +230,37 @@ ALIGN_USE_SPLICE_GUIDE = alignment_splice_guide_enabled(config)
 ALIGN_SPLICE_GUIDE_SOURCE = alignment_splice_guide_source(config)
 
 STAGE0_GTF = f"{RESULTS_DIR}/annotations/stage0_reference.gtf"
+STAGE1A_PRUNED_GTF = f"{RESULTS_DIR}/annotations/stage1a_pruned.gtf"
+STAGE1A_ACTIVE_GUIDE_GTF = f"{RESULTS_DIR}/annotations/stage1a_active_guide.gtf"
 STAGE1_GTF = f"{RESULTS_DIR}/annotations/stage1_candidate.gtf"
 STAGE2_GTF = f"{RESULTS_DIR}/annotations/final_cleaned.gtf"
 
+STRINGTIE_GUIDE_GTF = (
+    STAGE1A_ACTIVE_GUIDE_GTF if ROUTE == "prune_then_augment" else STAGE0_GTF
+)
+MERGE_BACKBONE_GTF = (
+    STAGE1A_PRUNED_GTF if ROUTE == "prune_then_augment" else STAGE0_GTF
+)
+SCORE_PRUNED_STAGE_JCC = (
+    ROUTE == "prune_then_augment"
+    and bool(module_config(config, "jcc_evaluation").get("score_pruned_stage", False))
+)
+
+EXPLICIT_CATALOG_GTF = bool(
+    ((config.get("reference") or {}).get("catalog_gtf") or "").strip()
+)
 if not ALIGN_USE_SPLICE_GUIDE:
     ALIGN_SPLICE_GUIDE_GTF = ""
 elif ALIGN_SPLICE_GUIDE_SOURCE == "reference_gtf":
     ALIGN_SPLICE_GUIDE_GTF = STAGE0_GTF
-elif CATALOG_GTF:
+elif EXPLICIT_CATALOG_GTF and CATALOG_GTF:
     ALIGN_SPLICE_GUIDE_GTF = CATALOG_GTF
 else:
     ALIGN_SPLICE_GUIDE_GTF = STAGE0_GTF
 
 STAGE_GTF_MAP = {
     "stage0": STAGE0_GTF,
+    "stage1a": STAGE1A_PRUNED_GTF,
     "stage1": STAGE1_GTF,
     "stage2": STAGE2_GTF,
 }
@@ -332,6 +350,14 @@ PIPELINE_TARGETS = [
     f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
     f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png",
 ]
+if ROUTE == "prune_then_augment":
+    PIPELINE_TARGETS.extend(
+        [
+            STAGE1A_PRUNED_GTF,
+            STAGE1A_ACTIVE_GUIDE_GTF,
+            f"{RESULTS_DIR}/audit/stage1a_pruning_audit.tsv",
+        ]
+    )
 if END_CALLING_ACTIVE:
     PIPELINE_TARGETS.extend(
         [
@@ -376,6 +402,8 @@ if ROUTE == "prune_reference":
     include: workflow_file("rules/routes/prune_reference.smk")
 elif ROUTE == "augment_reference":
     include: workflow_file("rules/routes/augment_reference.smk")
+elif ROUTE == "prune_then_augment":
+    include: workflow_file("rules/routes/prune_then_augment.smk")
 else:
     raise ValueError(f"Unsupported route: {ROUTE}")
 

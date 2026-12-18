@@ -41,7 +41,7 @@ from samples import (
     units_by_sample,
 )
 
-ALLOWED_ROUTES = {"prune_reference", "augment_reference"}
+ALLOWED_ROUTES = {"prune_reference", "augment_reference", "prune_then_augment"}
 ALLOWED_ROLES = {"short_rna", "long_rna", "end_5p", "end_3p"}
 ALLOWED_STRANDS = {"reverse", "forward", "unstranded", "auto"}
 ALLOWED_QUANT_ENGINES = {"salmon_bam", "salmon_fastq", "kallisto"}
@@ -102,7 +102,10 @@ def required_tools(config: dict[str, Any], samples: list[dict[str, str]]) -> lis
         tools.add("minimap2")
     if has_isoseq_preprocess_samples(samples):
         tools.add("isoseq")
-    if _enabled(config, "assembly") or config.get("route") == "augment_reference":
+    if _enabled(config, "assembly") or config.get("route") in {
+        "augment_reference",
+        "prune_then_augment",
+    }:
         tools.add("stringtie")
     if _enabled(config, "quantification"):
         eng = str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
@@ -453,8 +456,10 @@ def validate_resolved_config(
                         f"short_rna sample '{sr['sample_id']}' requires fastq_1 or sra_id when quantification.engine is '{q_eng}'"
                     )
 
-    if route == "prune_reference" and not _enabled(config, "pruning"):
-        errors.append("Route 'prune_reference' requires modules.pruning.enabled: true")
+    if route in {"prune_reference", "prune_then_augment"} and not _enabled(
+        config, "pruning"
+    ):
+        errors.append(f"Route '{route}' requires modules.pruning.enabled: true")
 
     if _enabled(config, "pruning"):
         unexp = str(
@@ -465,10 +470,10 @@ def validate_resolved_config(
                 f"pruning.unexpressed_genes must be one of {sorted(ALLOWED_UNEXPRESSED_POLICIES)}, got '{unexp}'"
             )
 
-    if route == "augment_reference":
+    if route in {"augment_reference", "prune_then_augment"}:
         if not _enabled(config, "assembly"):
             errors.append(
-                "Route 'augment_reference' requires modules.assembly.enabled: true"
+                f"Route '{route}' requires modules.assembly.enabled: true"
             )
         else:
             asm = _mod(config, "assembly")
@@ -493,6 +498,12 @@ def validate_resolved_config(
                 errors.append(
                     f"assembly.merger.engine must be one of {sorted(ALLOWED_MERGER_ENGINES)}, got '{m_eng}'"
                 )
+
+    jcc_cfg = _mod(config, "jcc_evaluation")
+    if "score_pruned_stage" in jcc_cfg and not isinstance(
+        jcc_cfg.get("score_pruned_stage"), bool
+    ):
+        errors.append("jcc_evaluation.score_pruned_stage must be true or false")
 
     # Alignment, trimming/adapters, and multi-stage tool extra checks
     aln_cfg = _mod(config, "alignment")

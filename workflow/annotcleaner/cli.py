@@ -40,7 +40,7 @@ from annotcleaner.cds_restore import (
 )
 from annotcleaner.end_attribution import attribute_ends_to_transcriptome
 from annotcleaner.end_caller import EndPeakCatalog, call_tss_and_cpas_peaks
-from annotcleaner.gtf_graph import load_gtf
+from annotcleaner.gtf_graph import TranscriptomeGTF, load_gtf
 from annotcleaner.jcc_surgery import run_jcc_guided_posthoc_surgery
 from annotcleaner.merge_engine import merge_sample_assemblies
 from annotcleaner.prune_engine import prune_transcriptome_against_evidence
@@ -187,6 +187,8 @@ def cmd_prune_stage1(args: argparse.Namespace) -> int:
     cfg, rows, conds = _load_resolved_and_samples(args.configfile)
     p_cfg = module_config(cfg, "pruning")
     sr_digests = _load_digests(Path(args.digest_dir), short_rna_samples(rows))
+    lr_digests = _load_digests(Path(args.digest_dir), long_rna_samples(rows))
+    active_gene_ids: set[str] = set()
 
     tg = load_gtf(args.gtf)
     pruned, audit_df, eb_res = prune_transcriptome_against_evidence(
@@ -207,6 +209,8 @@ def cmd_prune_stage1(args: argparse.Namespace) -> int:
         min_gene_sj_for_unique_prune=int(p_cfg.get("min_gene_sj_for_unique_prune", 15)),
         collapse_contained_subchains=bool(p_cfg.get("collapse_contained_subchains", True)),
         unexpressed_genes=str(p_cfg.get("unexpressed_genes", "keep_canonical")),
+        long_digests=lr_digests,
+        out_active_gene_ids=active_gene_ids,
     )
 
     if args.peaks_json and Path(args.peaks_json).exists():
@@ -224,6 +228,15 @@ def cmd_prune_stage1(args: argparse.Namespace) -> int:
         )
 
     pruned.write_gtf(args.out_gtf)
+    if args.out_active_gtf:
+        active_genes = {
+            gid: gloc for gid, gloc in pruned.genes.items() if gid in active_gene_ids
+        }
+        if not active_genes:
+            active_genes = dict(pruned.genes)
+        TranscriptomeGTF(genes=active_genes, chrom_order=pruned.chrom_order).write_gtf(
+            args.out_active_gtf
+        )
     Path(args.out_audit).parent.mkdir(parents=True, exist_ok=True)
     audit_df.to_csv(args.out_audit, sep="\t", index=False)
     if args.out_bins:
@@ -287,14 +300,19 @@ def cmd_merge_assemblies(args: argparse.Namespace) -> int:
         filter_splice_artifacts=bool(m_cfg.get("filter_splice_artifacts", True)),
         min_novel_intron_bp=int(m_cfg.get("min_novel_intron_bp", 25)),
         min_short_read_sj_rescue=int(m_cfg.get("min_short_read_sj_rescue", 3)),
-        rescue_catalog_loci=bool(m_cfg.get("rescue_catalog_loci", True)),
+        rescue_catalog_loci=bool(
+            m_cfg.get(
+                "rescue_catalog_loci",
+                str(cfg.get("route") or "").strip() != "prune_then_augment",
+            )
+        ),
     )
 
     Path(args.out_merge_report).parent.mkdir(parents=True, exist_ok=True)
     rep_df.to_csv(args.out_merge_report, sep="\t", index=False)
 
     audit_df = pd.DataFrame()
-    if not args.preguide_only and module_enabled(cfg, "pruning") and sr_digests:
+    if not args.preguide_only and module_enabled(cfg, "pruning") and (sr_digests or lr_digests):
         p_cfg = module_config(cfg, "pruning")
         merged, audit_df, _ = prune_transcriptome_against_evidence(
             gtf=merged,
@@ -320,6 +338,7 @@ def cmd_merge_assemblies(args: argparse.Namespace) -> int:
             filter_novel_splice_artifacts=bool(m_cfg.get("filter_splice_artifacts", True)),
             min_novel_intron_bp=int(m_cfg.get("min_novel_intron_bp", 25)),
             min_short_read_sj_rescue=int(m_cfg.get("min_short_read_sj_rescue", 3)),
+            long_digests=lr_digests,
         )
 
     if not args.preguide_only and args.peaks_json and Path(args.peaks_json).exists():
@@ -666,22 +685,48 @@ def cmd_report_trajectory(args: argparse.Namespace) -> int:
     g0 = load_gtf(args.stage0_gtf)
     g1 = load_gtf(args.stage1_gtf)
     g2 = load_gtf(args.stage2_gtf)
-    s1_label = (
-        "Stage 1: Pruned Reference"
-        if args.route == "prune_reference"
-        else "Stage 1: StringTie3 Augmented"
+
+    has_1a = bool(
+        args.stage1a_gtf
+        and args.stage1a_jcc
+        and Path(args.stage1a_gtf).exists()
+        and Path(args.stage1a_jcc).exists()
     )
-    summarize_jcc_trajectory(
-        stage_cohort_tsvs=[
+    if has_1a:
+        g1a = load_gtf(args.stage1a_gtf)
+        stage_tsvs = [
+            ("stage0", "Stage 0: Initial Reference", args.stage0_jcc),
+            ("stage1a", "Stage 1a: Pruned Reference", args.stage1a_jcc),
+            ("stage1", "Stage 1b: Pruned + StringTie3", args.stage1_jcc),
+            ("stage2", "Stage 2: JCC-Refined Final", args.stage2_jcc),
+        ]
+        stage_counts = {
+            "stage0": (g0.n_genes, g0.n_transcripts),
+            "stage1a": (g1a.n_genes, g1a.n_transcripts),
+            "stage1": (g1.n_genes, g1.n_transcripts),
+            "stage2": (g2.n_genes, g2.n_transcripts),
+        }
+    else:
+        if args.route == "prune_reference":
+            s1_label = "Stage 1: Pruned Reference"
+        elif args.route == "prune_then_augment":
+            s1_label = "Stage 1: Pruned + StringTie3"
+        else:
+            s1_label = "Stage 1: StringTie3 Augmented"
+        stage_tsvs = [
             ("stage0", "Stage 0: Initial Reference", args.stage0_jcc),
             ("stage1", s1_label, args.stage1_jcc),
             ("stage2", "Stage 2: JCC-Refined Final", args.stage2_jcc),
-        ],
-        stage_gtf_counts={
+        ]
+        stage_counts = {
             "stage0": (g0.n_genes, g0.n_transcripts),
             "stage1": (g1.n_genes, g1.n_transcripts),
             "stage2": (g2.n_genes, g2.n_transcripts),
-        },
+        }
+
+    summarize_jcc_trajectory(
+        stage_cohort_tsvs=stage_tsvs,
+        stage_gtf_counts=stage_counts,
         output_summary_tsv=args.out_summary,
         output_gene_trajectory_tsv=args.out_genes,
         output_plot_png=args.out_plot,
@@ -725,6 +770,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prn.add_argument("--gtf", required=True)
     p_prn.add_argument("--digest-dir", required=True)
     p_prn.add_argument("--out-gtf", required=True)
+    p_prn.add_argument("--out-active-gtf", default=None)
     p_prn.add_argument("--out-audit", required=True)
     p_prn.add_argument("--out-bins", default=None)
     p_prn.add_argument("--peaks-json", default=None)
@@ -789,6 +835,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep = sub.add_parser("report-trajectory")
     p_rep.add_argument("--stage0-gtf", required=True)
     p_rep.add_argument("--stage0-jcc", required=True)
+    p_rep.add_argument("--stage1a-gtf", default=None)
+    p_rep.add_argument("--stage1a-jcc", default=None)
     p_rep.add_argument("--stage1-gtf", required=True)
     p_rep.add_argument("--stage1-jcc", required=True)
     p_rep.add_argument("--stage2-gtf", required=True)

@@ -8,9 +8,10 @@ AnnotationCleaner is a Snakemake pipeline that builds or cleans a transcript iso
 
 Major additions and improvements in v2 include:
 
-1. **Two distinct cleaning strategies**:
+1. **Three distinct cleaning strategies**:
    - **Prune an existing comprehensive reference (`prune_reference`)**: Start from an off-the-shelf annotation like full GENCODE and remove isoforms whose unique splice junctions or unique exonic regions lack support above intronic pre-mRNA background across your biological conditions.
    - **Augment a minimal clean reference (`augment_reference`)**: Start from a high-confidence minimal reference (such as MANE Select or a strict primary-isoform GTF), assemble expressed isoforms with StringTie3 from short and/or long reads, and merge across samples while blocking multi-gene readthrough chimeras.
+   - **Prune a comprehensive reference, then augment (`prune_then_augment`)**: Start from a comprehensive reference (such as full GENCODE), prune unsupported isoforms and silent-gene noise first, and pass the expressed pruned annotation to StringTie3 (`-G`) to discover novel isoforms without bloating StringTie's guide graph—automatically promoting any re-assembled reference splice chains back to their official IDs and verified `CDS`.
 2. **Three-stage JCC scoring and automated post-hoc refinement**: Uses [`fastJCC`](https://github.com/isaacvock/fastJCC) to score Junction Coverage Compatibility (JCC) on (a) your initial reference, (b) the pruned or StringTie-augmented annotation, and (c) the final annotation after targeted cleanup of UTR overextensions and discordant isoforms—only keeping post-hoc edits at loci where compatibility improves.
 3. **5'-end, 3'-end, and optional long-read 3'-end calling**: Supply dedicated 5'-end (e.g., CAGE, STRIPE-seq, RAMPAGE) and/or 3'-end (e.g., QuantSeq, 3'-READS, PAS-seq) libraries—or optionally use poly(A)/PAS-validated long-read 3' ends with chemistry-specific rules (`ont_drna`, `isoseq`, `ont_cdna`, or `use_long_read_ends: false` to disable)—to anchor transcript ends and annotate alternative TSS/APA isoforms without truncating long distal 3' UTRs supported by short reads.
 4. **Built-in CDS calling, structural isoform classification, and splice-artifact filtering**: Calls coding sequences (`CDS` + UTRs + 50-nt NMD status) on novel isoforms via a self-contained 4-tier caller by default—or optionally via [`ORFanage`](https://github.com/alevar/ORFanage) and/or [`TD2`](https://github.com/Markusjsommer/TD2)—screens novel junctions for RT-switching, micro-intron, and non-canonical splice artifacts, rescues expressed `catalog_gtf` loci when assembled transfrags are fragmented, and writes a full SQANTI3-style structural classification table.
@@ -92,7 +93,7 @@ You can either run directly inside a cloned `AnnotationCleaner` repository or co
 
 Rather than putting every possible option for every workflow into one giant `config.yaml`, AnnotationCleaner includes a small configuration helper (`config/bin/cleanflow.py`) that generates a clean set of editable config files for the specific strategy you want to run.
 
-First, pick one of the two cleaning routes and a matching recipe:
+First, pick one of the three cleaning routes and a matching recipe:
 
 | Route | Recipe | Starting `gtf` | When to Use |
 | :--- | :--- | :--- | :--- |
@@ -101,6 +102,9 @@ First, pick one of the two cleaning routes and a matching recipe:
 | `augment_reference` | `clean_sr` | MANE / strict primary GTF | Augment a clean minimal reference with short-read StringTie3, optional `catalog_gtf` ID/CDS rescue, and `fastJCC` cleanup. |
 | `augment_reference` | `clean_lr_or_mix` | MANE / strict primary GTF | Augment a clean minimal reference using long-read (`-L`) or paired short+long (`--mix`) StringTie3 and `fastJCC` cleanup. |
 | `augment_reference` | `clean_multimodal` | MANE / strict primary GTF | Combine short/long RNA-seq assembly, 5'-end and/or 3'-end peak calling, `catalog_gtf` rescue, and `fastJCC` cleanup. |
+| `prune_then_augment` | `prune_augment_sr` | Full GENCODE / Ensembl | Prune unsupported isoforms from a comprehensive reference first, then augment expressed loci with short-read StringTie3 and `fastJCC` cleanup. |
+| `prune_then_augment` | `prune_augment_lr_or_mix` | Full GENCODE / Ensembl | Prune a comprehensive reference using pooled short/long evidence, then augment with long-read (`-L`) or paired (`--mix`) StringTie3 and `fastJCC` cleanup. |
+| `prune_then_augment` | `prune_augment_multimodal` | Full GENCODE / Ensembl | Prune a comprehensive reference, then run full multimodal StringTie3 augmentation with short/long RNA-seq, 5'/3'-end calling, and `fastJCC` cleanup. |
 
 You can list all routes and recipes from the terminal at any time:
 
@@ -108,6 +112,7 @@ You can list all routes and recipes from the terminal at any time:
 python config/bin/cleanflow.py list routes
 python config/bin/cleanflow.py list recipes --route prune_reference
 python config/bin/cleanflow.py list recipes --route augment_reference
+python config/bin/cleanflow.py list recipes --route prune_then_augment
 ```
 
 Initializing a run:
@@ -164,8 +169,8 @@ Replace the template rows in `config/samples/<run_name>.tsv` with your dataset's
 Fill in your genome files:
 
 - **`fasta`** *(required)*: Genome sequence FASTA used for alignment, Salmon bias modeling, `fastJCC`, coding-sequence verification, and 5'/3'-end internal-priming checks.
-- **`gtf`** *(required)*: Your starting GTF (a comprehensive reference like full GENCODE for `prune_reference`, or a clean minimal reference like MANE Select for `augment_reference`).
-- **`catalog_gtf`** *(optional, recommended for `augment_reference`)*: Path to a comprehensive reference GTF (e.g., full GENCODE). Used automatically to guide `STAR` and `minimap2` splice-junction alignment indexing when building indices, and whenever StringTie assembles a novel multi-exon transcript whose splice-junction chain matches an isoform in `catalog_gtf`, AnnotationCleaner promotes it from a generic `MSTRG` ID to its official `ENST` ID, `ENSG` gene, gene symbol, and verified coding sequence while keeping data-supported 5'/3' UTR ends.
+- **`gtf`** *(required)*: Your starting GTF (a comprehensive reference like full GENCODE for `prune_reference` and `prune_then_augment`, or a clean minimal reference like MANE Select for `augment_reference`).
+- **`catalog_gtf`** *(optional; recommended for `augment_reference`, automatic in `prune_then_augment`)*: Path to a comprehensive reference GTF (e.g., full GENCODE). Used automatically to guide `STAR` and `minimap2` splice-junction alignment indexing when building indices, and whenever StringTie assembles a novel multi-exon transcript whose splice-junction chain matches an isoform in `catalog_gtf`, AnnotationCleaner promotes it from a generic `MSTRG` ID to its official `ENST` ID, `ENSG` gene, gene symbol, and verified coding sequence while keeping data-supported 5'/3' UTR ends. In `prune_then_augment`, `catalog_gtf` defaults automatically to your unpruned starting `gtf` when left blank.
 - **`indexes.star` / `indexes.minimap2`** *(optional)*: Existing pre-built STAR genome directory or `minimap2` `.mmi` index (or destination path where AnnotationCleaner should build and save the index). Leave blank to build automatically under `results/<run_name>/reference/` when FASTQ or SRA samples need alignment.
 
 ### 4. Key Options in `config/runs/<run_name>.yaml`
@@ -177,11 +182,13 @@ Most defaults in `config/runs/<run_name>.yaml` work well out of the box. The opt
 - **PacBio Iso-Seq & Kinnex preprocessing (`modules.isoseq_preprocess`)**:
   - Automatically activates whenever a `long_rna` sample row supplies `pacbio_bam` (or `sra_id` with an explicit `pacbio_stage`). Auto-detects `subreads`, `kinnex_mas8`, `kinnex_mas16`, `hifi`, or `flnc` on local BAMs, runs parallel chunked `ccs` (`ccs_chunks: 8`) on subreads, optional `skera split` on Kinnex concatemers, `lima --isoseq --peek-guess` using bundled NEB/Clontech/Iso-Seq v2 primers (`primers_fasta: auto` or custom FASTA), and `isoseq refine` (`require_polya: true`), preserving pre-trim poly(A) tail lengths as `pt:i:` BAM tags into `minimap2 -ax splice:hq -uf -y`.
 - **How unexpressed genes are handled (`modules.pruning.unexpressed_genes`)**:
-  - `keep_canonical` *(default in `prune_reference`)*: For genes with zero expression in your cohort, keeps a single canonical isoform (prioritizing `MANE_Select` / `Ensembl_canonical` / longest `CDS`) and removes secondary isoforms. This keeps gene-level count tables complete without carrying dozens of unexpressed isoforms per silent gene.
+  - `keep_canonical` *(default in `prune_reference` and `prune_then_augment`)*: For genes with zero expression in your cohort, keeps a single canonical isoform (prioritizing `MANE_Select` / `Ensembl_canonical` / longest `CDS`) and removes secondary isoforms. In `prune_then_augment`, silent genes are omitted from the active guide passed to `stringtie -G` (`stage1a_active_guide.gtf`) so stray reads do not light up unexpressed templates, and their single canonical placeholder is re-attached during assembly merging.
   - `keep_all`: Leaves completely unexpressed genes untouched and only prunes unsupported isoforms within expressed genes.
   - `drop`: Removes unexpressed genes entirely for a strictly expressed-only GTF.
-- **StringTie assembly mode (`modules.assembly.mode`, for `augment_reference`)**:
+- **StringTie assembly mode (`modules.assembly.mode`, for `augment_reference` and `prune_then_augment`)**:
   - `short_only`, `long_only`, `mixed` / `auto` (uses `stringtie --mix` whenever `short_rna` and `long_rna` rows share a `pair_group`), or `two_stage_lr_then_sr` (builds a long-read guide first, then runs short-read assembly).
+- **Optional 4-stage JCC scoring in `prune_then_augment` (`modules.jcc_evaluation.score_pruned_stage`)**:
+  - Defaults to `false` (scores Stage 0 initial reference, Stage 1 pruned + StringTie3, and Stage 2 JCC-refined final with zero extra quantification passes). Set `score_pruned_stage: true` to also run Salmon + `fastJCC` on the intermediate `stage1a_pruned.gtf` and generate a 4-stage trajectory summary and plot separating the JCC gain from pruning vs. StringTie3 augmentation.
 - **Long-read 3'-end calling (`modules.end_calling`)**:
   - When `use_long_read_ends: true`, primary long-read 3' ends are filtered using chemistry-specific poly(A) and PAS rules (`long_read_chemistry`: `auto`, `ont_drna`, `isoseq`, or `ont_cdna`), linked directly to their full multi-intron splice chains, and guarded by paired short-read coverage (`attribution.short_read_utr_guard: true`) so PCR/RT length dropout cannot truncate expressed distal 3' UTRs. Set `use_long_read_ends: false` if you do not want `long_rna` treated like a 3'-end assay at all.
 - **Coding sequence / ORF calling (`modules.cds_calling.engine`)**:
@@ -217,7 +224,7 @@ snakemake --cores all --use-conda --rerun-triggers mtime --show-failed-logs
 All outputs for a run are written under `results/<run_name>/`:
 
 - **`annotations/final_cleaned.gtf`**: Your final cleaned annotation—complete with `gene`, `transcript`, `exon`, verified `CDS`, and UTR features—ready for downstream tools such as `fastq2EZbakR`, Salmon, RSEM, or STAR.
-- **`annotations/stage0_reference.gtf` & `annotations/stage1_candidate.gtf`**: Normalized starting reference (`stage0`) and intermediate annotation after pruning or StringTie augmentation (`stage1`), saved so you can inspect changes at any locus in IGV.
+- **`annotations/stage0_reference.gtf` & `annotations/stage1_candidate.gtf`** *(plus `stage1a_pruned.gtf` and `stage1a_active_guide.gtf` in `prune_then_augment`)*: Normalized starting reference (`stage0`), intermediate pruned guide (`stage1a` in `prune_then_augment`), and intermediate annotation after pruning or StringTie augmentation (`stage1`), saved so you can inspect changes at any locus in IGV.
 - **`annotations/end_features.gtf`** *(when 5'/3'-end calling is enabled)*: Called `TSS` and `3UTR` peak intervals with summit positions and read counts.
 - **`jcc/jcc_trajectory_overview.png`**: Four-panel diagnostic plot comparing Stage 0, Stage 1, and Stage 2 across your cohort (overall JCC distribution, counts of `WARN`/`FAIL` loci, unannotated splice-junction leakage, and per-gene before/after improvements from Stage-2 post-hoc refinement).
 - **`jcc/jcc_trajectory_summary.tsv` & `jcc/jcc_gene_trajectories.tsv`**: Cohort-wide summary metrics across all three stages and a per-gene table tracking how each spliced gene's JCC score and status (`PASS`, `CONSTITUTIVE_WARN`, `CONSTITUTIVE_FAIL`, `CONDITION_SPECIFIC_FLAG`) changed from Stage 0 to Stage 2.
