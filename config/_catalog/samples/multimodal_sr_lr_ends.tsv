@@ -1,7 +1,7 @@
 # Multimodal sample manifest supporting short_rna, long_rna, end_5p (TSS), and end_3p (CPAS) data.
-# Each row may provide a pre-aligned `bam` (taken as-is), local `fastq_1` (+ optional `fastq_2`),
-# or an NCBI `sra_id` (+ `sra_layout`), mixing short-read alignment (STAR), long-read alignment
-# (minimap2), SRA downloads, and pre-aligned BAMs in one run.
+# Each row may provide a pre-aligned `bam` (taken as-is), unaligned PacBio `pacbio_bam` (+ optional
+# `pacbio_stage`: auto | subreads | hifi | kinnex_mas8 | kinnex_mas16 | flnc), local `fastq_1` (+ `fastq_2`),
+# or an NCBI `sra_id` (+ `sra_layout`, or + explicit `pacbio_stage` to fetch original PacBio BAMs).
 # When a short_rna and long_rna sample share a non-empty `pair_group` and assembly.mode is `auto` or `mixed`,
 # StringTie runs `--mix <short.bam> <long.bam>` on that pair automatically.
 sample_id	unit_id	condition	assay_role	pair_group	bam	fastq_1	fastq_2	sra_id	sra_layout	sj_tab	strandedness	long_read_preset

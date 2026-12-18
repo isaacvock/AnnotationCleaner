@@ -1,24 +1,34 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 from typing import Any
 
 from params import (
     MULTI_STAGE_TOOL_SECTIONS,
     effective_trimming_config,
+    isoseq_preprocess_explicitly_disabled,
+    isoseq_preprocess_module_config,
     trimming_enabled,
     trimming_tool,
 )
 from refs import configured_index, resolve_ref_path
 from samples import (
+    ALLOWED_PACBIO_STAGES,
+    EXPLICIT_PACBIO_STAGES,
     SHORT_ALIGN_ROLES,
+    has_isoseq_preprocess_samples,
     has_sra_samples,
+    inspect_bam_file,
     long_align_samples,
     long_rna_samples,
     plan_stringtie_units,
     row_has_fastq,
+    row_has_pacbio_bam,
+    row_has_pacbio_sra,
     row_has_sra,
     row_is_paired,
+    row_needs_isoseq_preprocess,
     sample_has_bam,
     sample_has_quant_reads,
     sample_ids,
@@ -90,6 +100,8 @@ def required_tools(config: dict[str, Any], samples: list[dict[str, str]]) -> lis
             tools.add(t_tool)
     if long_align_samples(samples):
         tools.add("minimap2")
+    if has_isoseq_preprocess_samples(samples):
+        tools.add("isoseq")
     if _enabled(config, "assembly") or config.get("route") == "augment_reference":
         tools.add("stringtie")
     if _enabled(config, "quantification"):
@@ -238,9 +250,9 @@ def validate_resolved_config(
             errors.append(
                 f"Samples TSV is missing required column(s): {', '.join(missing_cols)}"
             )
-        if not ({"bam", "fastq_1", "sra_id"} & field_set):
+        if not ({"bam", "pacbio_bam", "fastq_1", "sra_id"} & field_set):
             errors.append(
-                "Samples TSV must include at least one input column ('bam', 'fastq_1', and/or 'sra_id')"
+                "Samples TSV must include at least one input column ('bam', 'pacbio_bam', 'fastq_1', and/or 'sra_id')"
             )
 
     if not samples:
@@ -287,6 +299,9 @@ def validate_resolved_config(
             )
 
         bam_p = row.get("resolved_bam", "")
+        pb_bam_p = row.get("resolved_pacbio_bam", "")
+        raw_pb_stage = row.get("raw_pacbio_stage", "").strip()
+        pb_stage = row.get("pacbio_stage", "").strip()
         fq1_p = row.get("resolved_fastq_1", "")
         fq2_p = row.get("resolved_fastq_2", "")
         sra = row.get("sra_id", "").strip()
@@ -303,15 +318,70 @@ def validate_resolved_config(
             errors.append(
                 f"Sample '{sid}' has invalid layout '{raw_layout}' (expected single or paired)"
             )
-
-        if not bam_p and not fq1_p and not sra:
+        if raw_pb_stage and pb_stage not in ALLOWED_PACBIO_STAGES:
             errors.append(
-                f"Sample '{sid}' must provide a 'bam' path, a 'fastq_1' path, or an 'sra_id'"
+                f"Sample '{sid}' has invalid pacbio_stage '{raw_pb_stage}' "
+                f"(expected one of {sorted(ALLOWED_PACBIO_STAGES)})"
             )
-        if bam_p and not Path(bam_p).exists():
-            warnings.append(
-                f"BAM path for sample '{sid}' does not exist yet: {row.get('bam')}"
+
+        if not bam_p and not pb_bam_p and not fq1_p and not sra:
+            errors.append(
+                f"Sample '{sid}' must provide a 'bam' path, a 'pacbio_bam' path, a 'fastq_1' path, or an 'sra_id'"
             )
+
+        if pb_bam_p:
+            if role != "long_rna":
+                errors.append(
+                    f"Sample '{sid}' sets pacbio_bam, which is valid only for assay_role='long_rna' (got '{role}')"
+                )
+            if bam_p or fq1_p or fq2_p or sra:
+                errors.append(
+                    f"Sample '{sid}' cannot combine 'pacbio_bam' with 'bam', 'fastq_1', 'fastq_2', or 'sra_id' on the same row"
+                )
+            if not Path(pb_bam_p).exists():
+                warnings.append(
+                    f"PacBio BAM path for sample '{sid}' does not exist yet: {row.get('pacbio_bam')}"
+                )
+            else:
+                pb_info = inspect_bam_file(pb_bam_p)
+                if pb_info.get("is_bam") and int(pb_info.get("n_ref", 0)) > 0:
+                    errors.append(
+                        f"Sample '{sid}' supplied an aligned genome BAM ({pb_info['n_ref']} @SQ reference contigs) "
+                        f"in column 'pacbio_bam': {row.get('pacbio_bam')}. Move pre-aligned genome BAMs to column 'bam'."
+                    )
+
+        if raw_pb_stage and not pb_bam_p:
+            if role != "long_rna":
+                errors.append(
+                    f"Sample '{sid}' sets pacbio_stage='{raw_pb_stage}', which is valid only for assay_role='long_rna'"
+                )
+            if bam_p:
+                errors.append(
+                    f"Sample '{sid}' cannot combine 'pacbio_stage' with pre-aligned genome 'bam' (use 'pacbio_bam' for unaligned PacBio BAMs)"
+                )
+            elif fq1_p:
+                errors.append(
+                    f"Sample '{sid}' cannot combine 'pacbio_stage' with 'fastq_1'; PacBio ccs/lima/isoseq refine require BAM metadata/tags "
+                    "(use 'pacbio_bam' for unaligned PacBio BAMs, or leave 'pacbio_stage' blank to align pre-refined FASTQs directly)"
+                )
+            elif sra and pb_stage == "auto":
+                errors.append(
+                    f"Sample '{sid}' sets sra_id='{sra}' with pacbio_stage='auto'; specify an explicit pacbio_stage "
+                    f"({sorted(EXPLICIT_PACBIO_STAGES)}) so Snakemake can plan the static DAG before download"
+                )
+
+        if bam_p:
+            if not Path(bam_p).exists():
+                warnings.append(
+                    f"BAM path for sample '{sid}' does not exist yet: {row.get('bam')}"
+                )
+            else:
+                b_info = inspect_bam_file(bam_p)
+                if b_info.get("is_bam") and int(b_info.get("n_ref", 0)) == 0:
+                    errors.append(
+                        f"Sample '{sid}' supplied an unaligned BAM (0 @SQ reference contigs) in column 'bam': {row.get('bam')}. "
+                        "Pre-aligned genome BAMs belong in 'bam'; move unaligned PacBio movie BAMs (subreads/HiFi/FLNC) to column 'pacbio_bam'."
+                    )
         if row_has_fastq(row):
             if not Path(fq1_p).exists():
                 warnings.append(
@@ -326,7 +396,7 @@ def validate_resolved_config(
                     warnings.append(
                         f"FASTQ R2 path for sample '{sid}' does not exist yet: {row.get('fastq_2')}"
                     )
-        elif row_has_sra(row):
+        elif row_has_sra(row) or row_has_pacbio_sra(row):
             if role == "long_rna" and sra_layout == "paired":
                 errors.append(
                     f"Long-read SRA sample '{sid}' ('long_rna') cannot use sra_layout='paired'"
@@ -458,6 +528,58 @@ def validate_resolved_config(
 
     _validate_tool_extras(config, errors)
     _validate_trimming_and_adapters(config, samples, errors, warnings)
+
+    # PacBio Iso-Seq / Kinnex preprocessing checks
+    pb_units = [r for r in samples if row_needs_isoseq_preprocess(r)]
+    iso_cfg = isoseq_preprocess_module_config(config)
+    raw_iso_en = iso_cfg.get("enabled", "auto")
+    if not isinstance(raw_iso_en, bool) and str(raw_iso_en).strip().lower() not in {
+        "auto",
+        "true",
+        "false",
+        "yes",
+        "no",
+        "1",
+        "0",
+    }:
+        errors.append(
+            f"modules.isoseq_preprocess.enabled must be auto, true, or false (got '{raw_iso_en}')"
+        )
+    if pb_units and isoseq_preprocess_explicitly_disabled(config):
+        errors.append(
+            "One or more samples require PacBio preprocessing ('pacbio_bam' or 'sra_id' + 'pacbio_stage'), "
+            "but modules.isoseq_preprocess.enabled is set to false"
+        )
+    try:
+        chunks_val = int(iso_cfg.get("ccs_chunks", 8))
+        if chunks_val < 1:
+            errors.append("modules.isoseq_preprocess.ccs_chunks must be >= 1")
+    except (TypeError, ValueError):
+        errors.append("modules.isoseq_preprocess.ccs_chunks must be an integer >= 1")
+    try:
+        rq_val = float(iso_cfg.get("ccs_min_rq", 0.99))
+        if not (0.0 < rq_val <= 1.0):
+            errors.append("modules.isoseq_preprocess.ccs_min_rq must be in (0.0, 1.0]")
+    except (TypeError, ValueError):
+        errors.append("modules.isoseq_preprocess.ccs_min_rq must be a float in (0.0, 1.0]")
+
+    for fasta_key, presets in (
+        ("primers_fasta", {"auto", "standard", "isoseq_standard", "isoseq_v2"}),
+        ("kinnex_adapters_fasta", {"auto", "mas8", "mas16"}),
+    ):
+        raw_fa = str(iso_cfg.get(fasta_key, "auto") or "auto").strip()
+        if raw_fa.lower() not in presets:
+            fa_p = resolve_ref_path(config, raw_fa)
+            if fa_p is not None and not fa_p.exists():
+                warnings.append(
+                    f"Custom modules.isoseq_preprocess.{fasta_key} path does not exist yet: {raw_fa}"
+                )
+
+    if pb_units and sys.platform == "darwin":
+        warnings.append(
+            "PacBio preprocessing tools (pbccs, pbskera, lima, isoseq) on Bioconda are compiled for linux-64; "
+            "macOS runs require Linux container execution (Docker/Apptainer) or a Linux host."
+        )
 
     # End-calling & CDS-calling module checks
     end_cfg = _mod(config, "end_calling")

@@ -7,6 +7,7 @@ routes:
       - fastp
       - cutadapt
       - sra_tools
+      - isoseq
       - star
       - minimap2
       - samtools
@@ -30,6 +31,7 @@ routes:
       - fastp
       - cutadapt
       - sra_tools
+      - isoseq
       - star
       - minimap2
       - samtools

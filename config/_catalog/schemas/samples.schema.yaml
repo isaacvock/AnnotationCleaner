@@ -4,15 +4,27 @@ required_columns:
   - condition
   - assay_role
   - strandedness
-# At least one of `bam` or `fastq_1` is required per row; rows may freely mix BAMs and FASTQs.
+# At least one of `bam`, `pacbio_bam`, `fastq_1`, or `sra_id` is required per row.
 optional_columns:
+  - unit_id
   - bam
+  - pacbio_bam
+  - pacbio_stage
   - pair_group
   - fastq_1
   - fastq_2
+  - sra_id
+  - sra_layout
   - sj_tab
   - long_read_preset
   - notes
+allowed_pacbio_stages:
+  - auto
+  - subreads
+  - hifi
+  - kinnex_mas8
+  - kinnex_mas16
+  - flnc
 allowed_assay_roles:
   - short_rna
   - long_rna

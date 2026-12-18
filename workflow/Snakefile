@@ -26,6 +26,7 @@ WORKFLOW_LIB_MODULES = [
 WORKFLOW_ASSETS = [
     "envs/annotcleaner.yaml",
     "envs/sra_tools.yaml",
+    "envs/isoseq.yaml",
     "envs/fastp.yaml",
     "envs/cutadapt.yaml",
     "envs/star.yaml",
@@ -36,7 +37,12 @@ WORKFLOW_ASSETS = [
     "envs/samtools.yaml",
     "envs/orfanage.yaml",
     "envs/td2.yaml",
+    "resources/primers/isoseq_standard.fasta",
+    "resources/primers/isoseq_v2_primers_12.fasta",
+    "resources/primers/mas8_primers.fasta",
+    "resources/primers/mas16_primers.fasta",
     "rules/common/sra_download.smk",
+    "rules/common/isoseq_preprocess.smk",
     "rules/common/trimming.smk",
     "rules/common/align_fastq.smk",
     "rules/common/bam_prep.smk",
@@ -63,6 +69,7 @@ WORKFLOW_ASSETS = [
     "annotcleaner/jcc_surgery.py",
     "annotcleaner/structural_qc.py",
     "annotcleaner/reporting.py",
+    "annotcleaner/pacbio_prep.py",
     "annotcleaner/cli.py",
 ]
 
@@ -142,7 +149,9 @@ from samples import (
     alignment_fastq_2,
     end_3p_samples,
     end_5p_samples,
+    has_isoseq_preprocess_samples,
     has_sra_samples,
+    isoseq_preprocess_units,
     load_samples,
     long_align_samples,
     long_rna_samples,
@@ -330,6 +339,13 @@ if END_CALLING_ACTIVE:
             f"{RESULTS_DIR}/annotations/end_features.gtf",
         ]
     )
+if has_isoseq_preprocess_samples(SAMPLES):
+    PIPELINE_TARGETS.extend(
+        [
+            f"{RESULTS_DIR}/audit/isoseq/{u}.preprocess_summary.json"
+            for u in isoseq_preprocess_units(SAMPLES)
+        ]
+    )
 
 
 rule all:
@@ -339,6 +355,9 @@ rule all:
 
 if has_sra_samples(SAMPLES):
     include: workflow_file("rules/common/sra_download.smk")
+
+if has_isoseq_preprocess_samples(SAMPLES):
+    include: workflow_file("rules/common/isoseq_preprocess.smk")
 
 if ALIGN_TRIM_SHORT and (
     SHORT_ALIGN_IDS
