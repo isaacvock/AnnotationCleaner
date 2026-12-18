@@ -81,7 +81,7 @@ if ASSEMBLY_MODE == "two_stage_lr_then_sr":
         threads:
             rule_res("merge_assemblies", "threads", 4)
         resources:
-            mem_mb=rule_res("merge_assemblies", "mem_mb", 12000),
+            mem_mb=rule_res("merge_assemblies", "mem_mb", 24000),
             runtime_min=rule_res("merge_assemblies", "runtime_min", 120)
         conda:
             workflow_file("envs/annotcleaner.yaml")
@@ -122,7 +122,7 @@ if MERGER_ENGINE == "stringtie":
         threads:
             rule_res("merge_assemblies", "threads", 4)
         resources:
-            mem_mb=rule_res("merge_assemblies", "mem_mb", 12000),
+            mem_mb=rule_res("merge_assemblies", "mem_mb", 24000),
             runtime_min=rule_res("merge_assemblies", "runtime_min", 120)
         conda:
             workflow_file("envs/stringtie.yaml")
@@ -156,7 +156,7 @@ if MERGER_ENGINE == "stringtie":
         threads:
             rule_res("merge_assemblies", "threads", 4)
         resources:
-            mem_mb=rule_res("merge_assemblies", "mem_mb", 12000),
+            mem_mb=rule_res("merge_assemblies", "mem_mb", 24000),
             runtime_min=rule_res("merge_assemblies", "runtime_min", 120)
         conda:
             workflow_file("envs/annotcleaner.yaml")
@@ -201,7 +201,7 @@ else:
         threads:
             rule_res("merge_assemblies", "threads", 4)
         resources:
-            mem_mb=rule_res("merge_assemblies", "mem_mb", 12000),
+            mem_mb=rule_res("merge_assemblies", "mem_mb", 24000),
             runtime_min=rule_res("merge_assemblies", "runtime_min", 120)
         conda:
             workflow_file("envs/annotcleaner.yaml")

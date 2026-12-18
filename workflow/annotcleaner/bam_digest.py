@@ -10,7 +10,7 @@ import json
 import multiprocessing as mp
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import numba as nb
 import numpy as np
@@ -960,22 +960,143 @@ def auto_detect_bam_strandedness(
     return "unstranded"
 
 
-@dataclass
 class SampleBamDigest:
-    """In-memory handle to a sample's single-pass RLE coverage, splice junctions, and 5'/3' end tracks."""
+    """In-memory handle to a sample's single-pass RLE coverage, splice junctions, and 5'/3' end tracks.
 
-    sample_id: str
-    strandedness: str
-    is_paired: bool
-    mean_read_length: float
-    n_primary_reads: int
-    # Keyed by (chrom, strand in {'+', '-'}) -> (r_starts_0, r_ends_0, r_vals_f32, cum_area_f64)
-    rle_by_cs: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]
-    # Keyed by (chrom, j_start_1b, j_end_1b, strand) -> (uniq_reads, mm_reads)
-    sj_table: Dict[Tuple[str, int, int, str], Tuple[float, float]]
-    # Keyed by (chrom, strand) -> (pos_1b_int32, total_cnt_int32, tagged_cnt_int32)
-    end5_by_cs: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray]]
-    end3_by_cs: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray]]
+    Stores splice junctions in compact coordinate-sorted NumPy arrays per `(chrom, strand)` (`sj_by_cs`,
+    24 bytes/junction) when loaded from `.digest.npz`, materializing the legacy `sj_table` dict lazily
+    only if accessed directly.
+    """
+
+    def __init__(
+        self,
+        sample_id: str,
+        strandedness: str,
+        is_paired: bool,
+        mean_read_length: float,
+        n_primary_reads: int,
+        rle_by_cs: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+        sj_table: Optional[Dict[Tuple[str, int, int, str], Tuple[float, float]]] = None,
+        end5_by_cs: Optional[Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
+        end3_by_cs: Optional[Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
+        *,
+        sj_by_cs: Optional[
+            Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]
+        ] = None,
+    ) -> None:
+        self.sample_id = sample_id
+        self.strandedness = strandedness
+        self.is_paired = is_paired
+        self.mean_read_length = mean_read_length
+        self.n_primary_reads = n_primary_reads
+        self.rle_by_cs = rle_by_cs
+        self._sj_table = sj_table
+        self._sj_by_cs = sj_by_cs
+        self.end5_by_cs = end5_by_cs if end5_by_cs is not None else {}
+        self.end3_by_cs = end3_by_cs if end3_by_cs is not None else {}
+
+    @property
+    def sj_table(self) -> Dict[Tuple[str, int, int, str], Tuple[float, float]]:
+        if self._sj_table is None:
+            tbl: Dict[Tuple[str, int, int, str], Tuple[float, float]] = {}
+            if self._sj_by_cs:
+                for (chrom, st), (s_arr, e_arr, u_arr, m_arr) in self._sj_by_cs.items():
+                    for js, je, u_v, m_v in zip(
+                        s_arr.tolist(), e_arr.tolist(), u_arr.tolist(), m_arr.tolist()
+                    ):
+                        tbl[(chrom, int(js), int(je), st)] = (float(u_v), float(m_v))
+            self._sj_table = tbl
+        return self._sj_table
+
+    @sj_table.setter
+    def sj_table(self, value: Dict[Tuple[str, int, int, str], Tuple[float, float]]) -> None:
+        self._sj_table = value
+        self._sj_by_cs = None
+
+    @property
+    def sj_by_cs(
+        self,
+    ) -> Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+        if self._sj_by_cs is None:
+            grouped: Dict[Tuple[str, str], List[Tuple[int, int, float, float]]] = (
+                collections.defaultdict(list)
+            )
+            if self._sj_table:
+                for (chrom, js, je, st), (u_v, m_v) in self._sj_table.items():
+                    grouped[(chrom, st)].append((int(js), int(je), float(u_v), float(m_v)))
+            built: Dict[
+                Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+            ] = {}
+            for cs, rows in grouped.items():
+                rows.sort(key=lambda r: (r[0], r[1]))
+                built[cs] = (
+                    np.array([r[0] for r in rows], dtype=np.int32),
+                    np.array([r[1] for r in rows], dtype=np.int32),
+                    np.array([r[2] for r in rows], dtype=np.float64),
+                    np.array([r[3] for r in rows], dtype=np.float64),
+                )
+            self._sj_by_cs = built
+        return self._sj_by_cs
+
+    def get_sj(self, chrom: str, js1: int, je1: int, strand: str) -> Tuple[float, float]:
+        """Binary-search `(uniq_reads, mm_reads)` for `(chrom, js1, je1, strand)` in `O(log J)` time."""
+        if self._sj_table is not None and self._sj_by_cs is None:
+            return self._sj_table.get((chrom, js1, je1, strand), (0.0, 0.0))
+        arrs = self.sj_by_cs.get((chrom, strand))
+        if arrs is None:
+            return (0.0, 0.0)
+        s_arr, e_arr, u_arr, m_arr = arrs
+        lo = int(np.searchsorted(s_arr, js1, side="left"))
+        hi = int(np.searchsorted(s_arr, js1, side="right"))
+        for idx in range(lo, hi):
+            if int(e_arr[idx]) == je1:
+                return (float(u_arr[idx]), float(m_arr[idx]))
+        return (0.0, 0.0)
+
+    def iter_sjs_in_region(
+        self, chrom: str, strand: str, start_1b: int, end_1b: int
+    ) -> Iterable[Tuple[int, int, float, float]]:
+        """Yield `(js1, je1, uniq_reads, mm_reads)` within `[start_1b, end_1b]` via binary search."""
+        arrs = self.sj_by_cs.get((chrom, strand))
+        if arrs is None:
+            return
+        s_arr, e_arr, u_arr, m_arr = arrs
+        lo = int(np.searchsorted(s_arr, int(start_1b), side="left"))
+        hi = int(np.searchsorted(s_arr, int(end_1b), side="right"))
+        for idx in range(lo, hi):
+            je = int(e_arr[idx])
+            if je <= end_1b:
+                yield (int(s_arr[idx]), je, float(u_arr[idx]), float(m_arr[idx]))
+
+    def accumulate_sjs(
+        self,
+        tot_max_map: Optional[Dict[Tuple[str, int, int, str], float]] = None,
+        tot_sum_map: Optional[Dict[Tuple[str, int, int, str], float]] = None,
+        uniq_max_map: Optional[Dict[Tuple[str, int, int, str], float]] = None,
+        whitelist_by_cs: Optional[Dict[Tuple[str, str], Set[Tuple[int, int]]]] = None,
+    ) -> None:
+        """Accumulate splice-junction counts into target dicts without materializing `sj_table`."""
+        for (chrom, st), (s_arr, e_arr, u_arr, m_arr) in self.sj_by_cs.items():
+            target_strands = (st,) if st in ("+", "-") else ("+", "-")
+            for s_char in target_strands:
+                wl: Optional[Set[Tuple[int, int]]] = None
+                if whitelist_by_cs is not None:
+                    wl = whitelist_by_cs.get((chrom, s_char))
+                    if not wl:
+                        continue
+                for js, je, u_cnt, m_cnt in zip(
+                    s_arr.tolist(), e_arr.tolist(), u_arr.tolist(), m_arr.tolist()
+                ):
+                    if wl is not None and (js, je) not in wl:
+                        continue
+                    k = (chrom, js, je, s_char)
+                    tot = u_cnt + 0.5 * m_cnt
+                    if uniq_max_map is not None and u_cnt > uniq_max_map[k]:
+                        uniq_max_map[k] = u_cnt
+                    if tot_max_map is not None and tot > tot_max_map[k]:
+                        tot_max_map[k] = tot
+                    if tot_sum_map is not None:
+                        tot_sum_map[k] += tot
 
     def query_intervals_read_counts(
         self, chrom: str, strand: str, starts_1b: np.ndarray, ends_1b: np.ndarray
@@ -1001,8 +1122,15 @@ class SampleBamDigest:
         """Write 9-column STAR-compatible SJ.out.tab table directly consumable by `fastJCC --sj`."""
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
+        rows: List[Tuple[str, int, int, str, float, float]] = []
+        for (chrom, st), (s_arr, e_arr, u_arr, m_arr) in self.sj_by_cs.items():
+            for js, je, u_cnt, m_cnt in zip(
+                s_arr.tolist(), e_arr.tolist(), u_arr.tolist(), m_arr.tolist()
+            ):
+                rows.append((chrom, js, je, st, u_cnt, m_cnt))
+        rows.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
         with p.open("w", encoding="utf-8", newline="\n") as fh:
-            for (chrom, js, je, st), (u_cnt, m_cnt) in sorted(self.sj_table.items()):
+            for chrom, js, je, st, u_cnt, m_cnt in rows:
                 st_code = "1" if st == "+" else ("2" if st == "-" else "0")
                 fh.write(f"{chrom}\t{js}\t{je}\t{st_code}\t1\t0\t{u_cnt:.6g}\t{m_cnt:.6g}\t50\n")
 
@@ -1032,13 +1160,14 @@ class SampleBamDigest:
             arrays[f"e3_c_{idx}"] = c3
             arrays[f"e3_t_{idx}"] = t3
 
-        sj_items = sorted(self.sj_table.items())
-        arrays["sj_starts"] = np.array([k[1] for k, _ in sj_items], dtype=np.int32)
-        arrays["sj_ends"] = np.array([k[2] for k, _ in sj_items], dtype=np.int32)
-        arrays["sj_uniq"] = np.array([v[0] for _, v in sj_items], dtype=np.float64)
-        arrays["sj_mm"] = np.array([v[1] for _, v in sj_items], dtype=np.float64)
-        sj_chroms = [k[0] for k, _ in sj_items]
-        sj_strands = [k[3] for k, _ in sj_items]
+        sj_cs_map = self.sj_by_cs
+        sj_keys = sorted(sj_cs_map.keys())
+        for idx, cs in enumerate(sj_keys):
+            s_a, e_a, u_a, m_a = sj_cs_map[cs]
+            arrays[f"sj_s_{idx}"] = s_a
+            arrays[f"sj_e_{idx}"] = e_a
+            arrays[f"sj_u_{idx}"] = u_a
+            arrays[f"sj_m_{idx}"] = m_a
 
         meta = {
             "sample_id": self.sample_id,
@@ -1049,53 +1178,91 @@ class SampleBamDigest:
             "rle_keys": cs_keys,
             "e5_keys": e5_keys,
             "e3_keys": e3_keys,
-            "sj_chroms": sj_chroms,
-            "sj_strands": sj_strands,
+            "sj_keys": sj_keys,
         }
         arrays["meta"] = np.array([json.dumps(meta)])
         np.savez_compressed(p, **arrays)
 
     @classmethod
-    def load_npz(cls, path: str | Path) -> "SampleBamDigest":
+    def load_npz(
+        cls,
+        path: str | Path,
+        *,
+        load_rle: bool = True,
+        load_sjs: bool = True,
+        load_ends: bool = True,
+        chrom_filter: Optional[str] = None,
+    ) -> "SampleBamDigest":
         with np.load(path, allow_pickle=False) as arc:
             meta = json.loads(str(arc["meta"][0]))
-            rle_by_cs = {}
-            for idx, (chrom, strand) in enumerate(meta["rle_keys"]):
-                rle_by_cs[(chrom, strand)] = (
-                    np.array(arc[f"rle_s_{idx}"], dtype=np.int32),
-                    np.array(arc[f"rle_e_{idx}"], dtype=np.int32),
-                    np.array(arc[f"rle_v_{idx}"], dtype=np.float32),
-                    np.array(arc[f"rle_c_{idx}"], dtype=np.float64),
-                )
-            end5_by_cs = {}
-            for idx, (chrom, strand) in enumerate(meta["e5_keys"]):
-                end5_by_cs[(chrom, strand)] = (
-                    np.array(arc[f"e5_p_{idx}"], dtype=np.int32),
-                    np.array(arc[f"e5_c_{idx}"], dtype=np.int32),
-                    np.array(arc[f"e5_t_{idx}"], dtype=np.int32),
-                )
-            end3_by_cs = {}
-            for idx, (chrom, strand) in enumerate(meta["e3_keys"]):
-                end3_by_cs[(chrom, strand)] = (
-                    np.array(arc[f"e3_p_{idx}"], dtype=np.int32),
-                    np.array(arc[f"e3_c_{idx}"], dtype=np.int32),
-                    np.array(arc[f"e3_t_{idx}"], dtype=np.int32),
-                )
-            sj_starts = arc["sj_starts"]
-            sj_ends = arc["sj_ends"]
-            sj_uniq = arc["sj_uniq"]
-            sj_mm = arc["sj_mm"]
-            sj_table = {
-                (c, int(s), int(e), st): (float(u), float(m))
-                for c, s, e, st, u, m in zip(
-                    meta["sj_chroms"],
-                    sj_starts,
-                    sj_ends,
-                    meta["sj_strands"],
-                    sj_uniq,
-                    sj_mm,
-                )
-            }
+            rle_by_cs: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+            if load_rle:
+                for idx, (chrom, strand) in enumerate(meta["rle_keys"]):
+                    if chrom_filter is not None and chrom != chrom_filter:
+                        continue
+                    rle_by_cs[(chrom, strand)] = (
+                        np.asarray(arc[f"rle_s_{idx}"], dtype=np.int32),
+                        np.asarray(arc[f"rle_e_{idx}"], dtype=np.int32),
+                        np.asarray(arc[f"rle_v_{idx}"], dtype=np.float32),
+                        np.asarray(arc[f"rle_c_{idx}"], dtype=np.float64),
+                    )
+
+            end5_by_cs: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+            end3_by_cs: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+            if load_ends:
+                for idx, (chrom, strand) in enumerate(meta["e5_keys"]):
+                    if chrom_filter is not None and chrom != chrom_filter:
+                        continue
+                    end5_by_cs[(chrom, strand)] = (
+                        np.asarray(arc[f"e5_p_{idx}"], dtype=np.int32),
+                        np.asarray(arc[f"e5_c_{idx}"], dtype=np.int32),
+                        np.asarray(arc[f"e5_t_{idx}"], dtype=np.int32),
+                    )
+                for idx, (chrom, strand) in enumerate(meta["e3_keys"]):
+                    if chrom_filter is not None and chrom != chrom_filter:
+                        continue
+                    end3_by_cs[(chrom, strand)] = (
+                        np.asarray(arc[f"e3_p_{idx}"], dtype=np.int32),
+                        np.asarray(arc[f"e3_c_{idx}"], dtype=np.int32),
+                        np.asarray(arc[f"e3_t_{idx}"], dtype=np.int32),
+                    )
+
+            sj_by_cs: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+            if load_sjs:
+                if "sj_keys" in meta:
+                    for idx, (chrom, strand) in enumerate(meta["sj_keys"]):
+                        if chrom_filter is not None and chrom != chrom_filter:
+                            continue
+                        sj_by_cs[(chrom, strand)] = (
+                            np.asarray(arc[f"sj_s_{idx}"], dtype=np.int32),
+                            np.asarray(arc[f"sj_e_{idx}"], dtype=np.int32),
+                            np.asarray(arc[f"sj_u_{idx}"], dtype=np.float64),
+                            np.asarray(arc[f"sj_m_{idx}"], dtype=np.float64),
+                        )
+                else:
+                    # Backwards-compatible loader for pre-existing `.digest.npz` archives
+                    sj_starts = np.asarray(arc["sj_starts"], dtype=np.int32)
+                    sj_ends = np.asarray(arc["sj_ends"], dtype=np.int32)
+                    sj_uniq = np.asarray(arc["sj_uniq"], dtype=np.float64)
+                    sj_mm = np.asarray(arc["sj_mm"], dtype=np.float64)
+                    buckets: Dict[Tuple[str, str], array.array] = {}
+                    for i, (c, st) in enumerate(zip(meta["sj_chroms"], meta["sj_strands"])):
+                        if chrom_filter is not None and c != chrom_filter:
+                            continue
+                        b = buckets.get((c, st))
+                        if b is None:
+                            b = array.array(_INT32_ARRAY_CODE)
+                            buckets[(c, st)] = b
+                        b.append(i)
+                    for cs, buf in buckets.items():
+                        idxs = np.frombuffer(buf, dtype=np.int32)
+                        s_sub = sj_starts[idxs].copy()
+                        e_sub = sj_ends[idxs].copy()
+                        u_sub = sj_uniq[idxs].copy()
+                        m_sub = sj_mm[idxs].copy()
+                        # `sj_items` in legacy archives was sorted by `(chrom, start, end, strand)`
+                        sj_by_cs[cs] = (s_sub, e_sub, u_sub, m_sub)
+
             return cls(
                 sample_id=str(meta["sample_id"]),
                 strandedness=str(meta["strandedness"]),
@@ -1103,10 +1270,57 @@ class SampleBamDigest:
                 mean_read_length=float(meta["mean_read_length"]),
                 n_primary_reads=int(meta["n_primary_reads"]),
                 rle_by_cs=rle_by_cs,
-                sj_table=sj_table,
+                sj_table=None,
                 end5_by_cs=end5_by_cs,
                 end3_by_cs=end3_by_cs,
+                sj_by_cs=sj_by_cs,
             )
+
+
+@dataclass(frozen=True)
+class LazyBamDigest:
+    """Lightweight handle to a `.digest.npz` on disk so cohort stages stream one sample at a time."""
+
+    path: Path
+    sample_id: str
+
+    def load(
+        self,
+        *,
+        load_rle: bool = True,
+        load_sjs: bool = True,
+        load_ends: bool = False,
+        chrom_filter: Optional[str] = None,
+    ) -> SampleBamDigest:
+        return SampleBamDigest.load_npz(
+            self.path,
+            load_rle=load_rle,
+            load_sjs=load_sjs,
+            load_ends=load_ends,
+            chrom_filter=chrom_filter,
+        )
+
+
+DigestInput = Union[SampleBamDigest, LazyBamDigest]
+
+
+def open_digest(
+    item: DigestInput,
+    *,
+    load_rle: bool = True,
+    load_sjs: bool = True,
+    load_ends: bool = False,
+    chrom_filter: Optional[str] = None,
+) -> SampleBamDigest:
+    """Return an in-memory `SampleBamDigest`, loading selectively from disk when `item` is a `LazyBamDigest`."""
+    if isinstance(item, SampleBamDigest):
+        return item
+    return item.load(
+        load_rle=load_rle,
+        load_sjs=load_sjs,
+        load_ends=load_ends,
+        chrom_filter=chrom_filter,
+    )
 
 
 def build_sample_bam_digest(

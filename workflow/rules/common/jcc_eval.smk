@@ -136,7 +136,7 @@ if CDS_ENGINE == "native":
         threads:
             rule_res("posthoc_surgery", "threads", 8)
         resources:
-            mem_mb=rule_res("posthoc_surgery", "mem_mb", 16000),
+            mem_mb=rule_res("posthoc_surgery", "mem_mb", 24000),
             runtime_min=rule_res("posthoc_surgery", "runtime_min", 120)
         conda:
             workflow_file("envs/annotcleaner.yaml")
@@ -194,7 +194,7 @@ else:
         threads:
             rule_res("posthoc_surgery", "threads", 8)
         resources:
-            mem_mb=rule_res("posthoc_surgery", "mem_mb", 16000),
+            mem_mb=rule_res("posthoc_surgery", "mem_mb", 24000),
             runtime_min=rule_res("posthoc_surgery", "runtime_min", 120)
         conda:
             workflow_file("envs/annotcleaner.yaml")
@@ -371,7 +371,7 @@ else:
             f"{RESULTS_DIR}/logs/surgery/stage2_finalize_cds_qc.log"
         threads: 4
         resources:
-            mem_mb=12000,
+            mem_mb=16000,
             runtime_min=60
         conda:
             workflow_file("envs/annotcleaner.yaml")

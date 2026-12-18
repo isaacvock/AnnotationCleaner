@@ -31,7 +31,12 @@ if importlib.util.find_spec("fastjcc") is None:
 from fastjcc.bias import FragmentBiasModel
 from fastjcc.cli import main as fastjcc_cli_main
 
-from annotcleaner.bam_digest import SampleBamDigest, build_sample_bam_digest
+from annotcleaner.bam_digest import (
+    DigestInput,
+    LazyBamDigest,
+    SampleBamDigest,
+    build_sample_bam_digest,
+)
 from annotcleaner.cds_restore import (
     apply_orfanage_cds_gtf,
     call_transcriptome_cds,
@@ -45,7 +50,10 @@ from annotcleaner.jcc_surgery import run_jcc_guided_posthoc_surgery
 from annotcleaner.merge_engine import merge_sample_assemblies
 from annotcleaner.prune_engine import prune_transcriptome_against_evidence
 from annotcleaner.reporting import summarize_jcc_trajectory
-from annotcleaner.structural_qc import classify_transcriptome_structure
+from annotcleaner.structural_qc import (
+    ReferenceSpliceIndex,
+    classify_transcriptome_structure,
+)
 from params import effective_minimap2_preset
 from refs import catalog_gtf_path, fasta_path
 
@@ -79,6 +87,15 @@ def _load_digests(digest_dir: Path, sample_rows: List[Dict[str, str]]) -> List[S
         p = digest_dir / f"{r['sample_id']}.digest.npz"
         if p.exists():
             out.append(SampleBamDigest.load_npz(p))
+    return out
+
+
+def _lazy_digests(digest_dir: Path, sample_rows: List[Dict[str, str]]) -> List[LazyBamDigest]:
+    out: List[LazyBamDigest] = []
+    for r in sample_rows:
+        p = digest_dir / f"{r['sample_id']}.digest.npz"
+        if p.exists():
+            out.append(LazyBamDigest(path=p, sample_id=r["sample_id"]))
     return out
 
 
@@ -186,12 +203,12 @@ def cmd_call_ends(args: argparse.Namespace) -> int:
 def cmd_prune_stage1(args: argparse.Namespace) -> int:
     cfg, rows, conds = _load_resolved_and_samples(args.configfile)
     p_cfg = module_config(cfg, "pruning")
-    sr_digests = _load_digests(Path(args.digest_dir), short_rna_samples(rows))
-    lr_digests = _load_digests(Path(args.digest_dir), long_rna_samples(rows))
+    sr_digests = _lazy_digests(Path(args.digest_dir), short_rna_samples(rows))
+    lr_digests = _lazy_digests(Path(args.digest_dir), long_rna_samples(rows))
     active_gene_ids: set[str] = set()
 
     tg = load_gtf(args.gtf)
-    pruned, audit_df, eb_res = prune_transcriptome_against_evidence(
+    pruned, audit_df, _ = prune_transcriptome_against_evidence(
         gtf=tg,
         digests=sr_digests,
         sample_conditions=conds,
@@ -211,21 +228,26 @@ def cmd_prune_stage1(args: argparse.Namespace) -> int:
         unexpressed_genes=str(p_cfg.get("unexpressed_genes", "keep_canonical")),
         long_digests=lr_digests,
         out_active_gene_ids=active_gene_ids,
+        build_bins_df=False,
+        stream_bins_tsv=args.out_bins,
     )
+    del tg
 
     if args.peaks_json and Path(args.peaks_json).exists():
         cat = EndPeakCatalog.load_json(args.peaks_json)
         att_cfg = module_config(cfg, "end_calling").get("attribution") or {}
+        sr_rle = [d.load(load_rle=True, load_sjs=False, load_ends=False) for d in sr_digests]
         pruned = attribute_ends_to_transcriptome(
             pruned,
             cat,
-            short_digests=sr_digests,
+            short_digests=sr_rle,
             min_covariation_r2=float(att_cfg.get("min_covariation_r2", 0.60)),
             min_secondary_tandem_usage=float(att_cfg.get("min_secondary_tandem_usage", 0.10)),
             max_tandem_isoforms_per_end=int(att_cfg.get("max_tandem_isoforms_per_end", 2)),
             short_read_utr_guard=bool(att_cfg.get("short_read_utr_guard", True)),
             short_read_utr_guard_ratio=float(att_cfg.get("short_read_utr_guard_ratio", 0.35)),
         )
+        del sr_rle
 
     pruned.write_gtf(args.out_gtf)
     if args.out_active_gtf:
@@ -239,9 +261,6 @@ def cmd_prune_stage1(args: argparse.Namespace) -> int:
         )
     Path(args.out_audit).parent.mkdir(parents=True, exist_ok=True)
     audit_df.to_csv(args.out_audit, sep="\t", index=False)
-    if args.out_bins:
-        Path(args.out_bins).parent.mkdir(parents=True, exist_ok=True)
-        eb_res.exon_bins_df.to_csv(args.out_bins, sep="\t", index=False)
     return 0
 
 
@@ -268,12 +287,12 @@ def cmd_merge_assemblies(args: argparse.Namespace) -> int:
     )
 
     sr_digests = (
-        _load_digests(Path(args.digest_dir), short_rna_samples(rows))
+        _lazy_digests(Path(args.digest_dir), short_rna_samples(rows))
         if (args.digest_dir and not args.preguide_only)
         else []
     )
     lr_digests = (
-        _load_digests(Path(args.digest_dir), long_rna_samples(rows))
+        _lazy_digests(Path(args.digest_dir), long_rna_samples(rows))
         if (args.digest_dir and not args.preguide_only)
         else []
     )
@@ -314,6 +333,13 @@ def cmd_merge_assemblies(args: argparse.Namespace) -> int:
     audit_df = pd.DataFrame()
     if not args.preguide_only and module_enabled(cfg, "pruning") and (sr_digests or lr_digests):
         p_cfg = module_config(cfg, "pruning")
+        do_filter_art = bool(m_cfg.get("filter_splice_artifacts", True))
+        ref_idx = (
+            ReferenceSpliceIndex.build(guide, catalog)
+            if (do_filter_art and (guide is not None or catalog is not None))
+            else None
+        )
+        del guide, catalog
         merged, audit_df, _ = prune_transcriptome_against_evidence(
             gtf=merged,
             digests=sr_digests,
@@ -332,28 +358,33 @@ def cmd_merge_assemblies(args: argparse.Namespace) -> int:
             min_gene_sj_for_unique_prune=int(p_cfg.get("min_gene_sj_for_unique_prune", 15)),
             collapse_contained_subchains=bool(p_cfg.get("collapse_contained_subchains", True)),
             unexpressed_genes="keep_all",
-            reference_gtf=guide,
-            catalog_gtf=catalog,
             fasta_path=fasta_path(cfg),
-            filter_novel_splice_artifacts=bool(m_cfg.get("filter_splice_artifacts", True)),
+            filter_novel_splice_artifacts=do_filter_art,
             min_novel_intron_bp=int(m_cfg.get("min_novel_intron_bp", 25)),
             min_short_read_sj_rescue=int(m_cfg.get("min_short_read_sj_rescue", 3)),
             long_digests=lr_digests,
+            build_bins_df=False,
+            ref_splice_index=ref_idx,
         )
+        del ref_idx
+    else:
+        del guide, catalog
 
     if not args.preguide_only and args.peaks_json and Path(args.peaks_json).exists():
         cat = EndPeakCatalog.load_json(args.peaks_json)
         att_cfg = module_config(cfg, "end_calling").get("attribution") or {}
+        sr_rle = [d.load(load_rle=True, load_sjs=False, load_ends=False) for d in sr_digests]
         merged = attribute_ends_to_transcriptome(
             merged,
             cat,
-            short_digests=sr_digests,
+            short_digests=sr_rle,
             min_covariation_r2=float(att_cfg.get("min_covariation_r2", 0.60)),
             min_secondary_tandem_usage=float(att_cfg.get("min_secondary_tandem_usage", 0.10)),
             max_tandem_isoforms_per_end=int(att_cfg.get("max_tandem_isoforms_per_end", 2)),
             short_read_utr_guard=bool(att_cfg.get("short_read_utr_guard", True)),
             short_read_utr_guard_ratio=float(att_cfg.get("short_read_utr_guard_ratio", 0.35)),
         )
+        del sr_rle
 
     merged.write_gtf(args.out_gtf)
     if args.out_audit:
@@ -472,7 +503,7 @@ def _run_cds_and_structural_qc(
     target_gtf,
     guide,
     catalog,
-    sr_digests: List[SampleBamDigest],
+    sr_digests: List[DigestInput],
     peak_cat: Optional[EndPeakCatalog],
     orfanage_gtf: Optional[str] = None,
     td2_pep: Optional[str] = None,
@@ -520,7 +551,7 @@ def cmd_jcc_surgery(args: argparse.Namespace) -> int:
     cfg, rows, conds = _load_resolved_and_samples(args.configfile)
     s_cfg = module_config(cfg, "posthoc_surgery")
     sr_rows = short_rna_samples(rows)
-    sr_digests = _load_digests(Path(args.digest_dir), sr_rows)
+    sr_digests = _lazy_digests(Path(args.digest_dir), sr_rows)
 
     bias_dir = Path(args.bias_dir)
     bias_models: Dict[str, FragmentBiasModel] = {}
@@ -648,7 +679,7 @@ def cmd_prepare_td2_fasta(args: argparse.Namespace) -> int:
 def cmd_finalize_stage2(args: argparse.Namespace) -> int:
     """Merge external `ORFanage` / `TD2` CDS calls and emit final SQANTI3 structural classification & final GTF."""
     cfg, rows, _ = _load_resolved_and_samples(args.configfile)
-    sr_digests = _load_digests(Path(args.digest_dir), short_rna_samples(rows))
+    sr_digests = _lazy_digests(Path(args.digest_dir), short_rna_samples(rows))
     peak_cat = (
         EndPeakCatalog.load_json(args.peaks_json)
         if (args.peaks_json and Path(args.peaks_json).exists())

@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import pyfaidx
 
-from .bam_digest import SampleBamDigest, query_rle_intervals_area
+from .bam_digest import DigestInput, open_digest, query_rle_intervals_area
 from .gtf_graph import GeneLocus, TranscriptModel, TranscriptomeGTF
 from .intronic_eb import (
     ExonBinSupportResult,
@@ -110,7 +110,7 @@ def _trim_tx_against_bin_support(
 def _augment_gene_bins_with_long_reads(
     gtf: TranscriptomeGTF,
     gene_bins: Dict[str, List[Tuple[int, int, int, frozenset[str], bool]]],
-    long_digests: Sequence[SampleBamDigest],
+    long_digests: Sequence[DigestInput],
     exon_bin_size_bp: int,
     coverage_floor: float,
 ) -> Dict[str, List[Tuple[int, int, int, frozenset[str], bool]]]:
@@ -118,52 +118,84 @@ def _augment_gene_bins_with_long_reads(
     if not long_digests or gtf.n_genes == 0:
         return gene_bins
 
-    records: List[Tuple[str, str, str, int, int, int, frozenset[str], bool]] = []
+    gene_order: List[str] = []
+    gene_slices: List[Tuple[int, int]] = []
+    b_is: List[int] = []
+    tx_sets: List[frozenset[str]] = []
+    sup_flags: List[bool] = []
+    starts_list: List[int] = []
+    ends_list: List[int] = []
+    by_cs: Dict[Tuple[str, str], List[int]] = collections.defaultdict(list)
+
     for gid, gloc in gtf.genes.items():
+        cs = (gloc.chrom, gloc.strand)
         existing = gene_bins.get(gid)
+        s_idx0 = len(starts_list)
         if existing:
             for b_i, bs, be, tx_set, is_sup in existing:
-                records.append((gid, gloc.chrom, gloc.strand, bs, be, b_i, tx_set, is_sup))
+                by_cs[cs].append(len(starts_list))
+                starts_list.append(bs - 1)
+                ends_list.append(be)
+                b_is.append(b_i)
+                tx_sets.append(tx_set)
+                sup_flags.append(is_sup)
         else:
             for b_i, (bs, be, tx_tup) in enumerate(_disjoin_gene_exons(gloc, exon_bin_size_bp)):
-                records.append((gid, gloc.chrom, gloc.strand, bs, be, b_i, frozenset(tx_tup), False))
+                by_cs[cs].append(len(starts_list))
+                starts_list.append(bs - 1)
+                ends_list.append(be)
+                b_is.append(b_i)
+                tx_sets.append(frozenset(tx_tup))
+                sup_flags.append(False)
+        s_idx1 = len(starts_list)
+        if s_idx1 > s_idx0:
+            gene_order.append(gid)
+            gene_slices.append((s_idx0, s_idx1))
 
-    if not records:
+    n_rec = len(starts_list)
+    if n_rec == 0:
         return gene_bins
 
-    n_rec = len(records)
-    starts_0 = np.array([r[3] - 1 for r in records], dtype=np.int32)
-    ends_0 = np.array([r[4] for r in records], dtype=np.int32)
+    starts_0 = np.asarray(starts_list, dtype=np.int32)
+    ends_0 = np.asarray(ends_list, dtype=np.int32)
+    del starts_list, ends_list
     widths = (ends_0 - starts_0).astype(np.float64)
-    by_cs: Dict[Tuple[str, str], List[int]] = collections.defaultdict(list)
-    for idx, r in enumerate(records):
-        by_cs[(r[1], r[2])].append(idx)
+    by_cs_arr = {cs: np.asarray(idxs, dtype=np.int32) for cs, idxs in by_cs.items()}
+    del by_cs
 
     max_lr_reads = np.zeros(n_rec, dtype=np.float64)
-    for dig in long_digests:
+    for dig_ref in long_digests:
+        dig = open_digest(dig_ref, load_rle=True, load_sjs=False, load_ends=False)
         rlen = max(1.0, float(dig.mean_read_length))
-        for cs, idxs in by_cs.items():
+        for cs, idx_arr in by_cs_arr.items():
             rle = dig.rle_by_cs.get(cs)
             if rle is None:
                 continue
-            idx_arr = np.asarray(idxs, dtype=np.int32)
             areas = query_rle_intervals_area(
                 rle[0], rle[1], rle[2], rle[3], starts_0[idx_arr], ends_0[idx_arr]
             )
             eff_span = np.maximum(1.0, np.minimum(widths[idx_arr], rlen))
             counts = areas / eff_span
             max_lr_reads[idx_arr] = np.maximum(max_lr_reads[idx_arr], counts)
+        del dig
 
-    augmented: Dict[str, List[Tuple[int, int, int, frozenset[str], bool]]] = collections.defaultdict(list)
     floor = float(coverage_floor)
-    for idx, (gid, _, _, bs, be, b_i, tx_set, is_sup) in enumerate(records):
-        augmented[gid].append((b_i, bs, be, tx_set, bool(is_sup or (max_lr_reads[idx] >= floor))))
-    return dict(augmented)
+    lr_pass = (max_lr_reads >= floor).tolist()
+    s1_list = (starts_0 + 1).tolist()
+    e1_list = ends_0.tolist()
+
+    augmented: Dict[str, List[Tuple[int, int, int, frozenset[str], bool]]] = {}
+    for gid, (b0, b1) in zip(gene_order, gene_slices):
+        augmented[gid] = [
+            (b_is[k], s1_list[k], e1_list[k], tx_sets[k], bool(sup_flags[k] or lr_pass[k]))
+            for k in range(b0, b1)
+        ]
+    return augmented
 
 
 def prune_transcriptome_against_evidence(
     gtf: TranscriptomeGTF,
-    digests: Sequence[SampleBamDigest],
+    digests: Sequence[DigestInput],
     sample_conditions: Dict[str, str],
     eb_result: Optional[ExonBinSupportResult] = None,
     protect_guides: bool = False,
@@ -186,8 +218,11 @@ def prune_transcriptome_against_evidence(
     filter_novel_splice_artifacts: bool = True,
     min_novel_intron_bp: int = 25,
     min_short_read_sj_rescue: int = 3,
-    long_digests: Sequence[SampleBamDigest] = (),
+    long_digests: Sequence[DigestInput] = (),
     out_active_gene_ids: Optional[Set[str]] = None,
+    build_bins_df: bool = True,
+    stream_bins_tsv: Optional[str | Path] = None,
+    ref_splice_index: Optional[ReferenceSpliceIndex] = None,
 ) -> Tuple[TranscriptomeGTF, pd.DataFrame, ExonBinSupportResult]:
     """Prune unsupported isoforms and trim pre-mRNA terminal overhangs across a multi-sample cohort."""
     if eb_result is None:
@@ -204,6 +239,8 @@ def prune_transcriptome_against_evidence(
             disp_slope=disp_slope,
             disp_intercept=disp_intercept,
             min_condition_replicate_frac=min_condition_replicate_frac,
+            build_bins_df=build_bins_df,
+            stream_bins_tsv=stream_bins_tsv,
         )
 
     eff_gene_bins = _augment_gene_bins_with_long_reads(
@@ -214,47 +251,41 @@ def prune_transcriptome_against_evidence(
         coverage_floor=coverage_floor,
     )
 
+    # Restrict SJ dictionary aggregation strictly to introns present in `gtf` (~380k vs millions of noisy BAM SJs)
+    gtf_introns_by_cs: Dict[Tuple[str, str], Set[Tuple[int, int]]] = collections.defaultdict(set)
+    for tx in gtf.iter_transcripts():
+        if tx.is_multi_exon:
+            gtf_introns_by_cs[(tx.chrom, tx.strand)].update(tx.introns)
+
     # Aggregate max single-sample unique (short-read) and unique+mm spliced reads per intron across SR + LR
     sj_uniq_max_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
     sj_max_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
     sj_sum_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
     lr_sj_sum_by_intron: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
 
-    for dig in digests:
-        for (chrom, js, je, st), (u_cnt, m_cnt) in dig.sj_table.items():
-            tot = u_cnt + 0.5 * m_cnt
-            if st in ("+", "-"):
-                k = (chrom, js, je, st)
-                if u_cnt > sj_uniq_max_by_intron[k]:
-                    sj_uniq_max_by_intron[k] = u_cnt
-                if tot > sj_max_by_intron[k]:
-                    sj_max_by_intron[k] = tot
-                sj_sum_by_intron[k] += tot
-            else:
-                for s_char in ("+", "-"):
-                    k = (chrom, js, je, s_char)
-                    if u_cnt > sj_uniq_max_by_intron[k]:
-                        sj_uniq_max_by_intron[k] = u_cnt
-                    if tot > sj_max_by_intron[k]:
-                        sj_max_by_intron[k] = tot
-                    sj_sum_by_intron[k] += tot
+    for dig_ref in digests:
+        dig = open_digest(dig_ref, load_rle=False, load_sjs=True, load_ends=False)
+        dig.accumulate_sjs(
+            tot_max_map=sj_max_by_intron,
+            tot_sum_map=sj_sum_by_intron,
+            uniq_max_map=sj_uniq_max_by_intron,
+            whitelist_by_cs=gtf_introns_by_cs,
+        )
+        del dig
 
-    for dig in long_digests:
-        for (chrom, js, je, st), (u_cnt, m_cnt) in dig.sj_table.items():
-            tot = u_cnt + 0.5 * m_cnt
-            if st in ("+", "-"):
-                k = (chrom, js, je, st)
-                if tot > sj_max_by_intron[k]:
-                    sj_max_by_intron[k] = tot
-                sj_sum_by_intron[k] += tot
-                lr_sj_sum_by_intron[k] += tot
-            else:
-                for s_char in ("+", "-"):
-                    k = (chrom, js, je, s_char)
-                    if tot > sj_max_by_intron[k]:
-                        sj_max_by_intron[k] = tot
-                    sj_sum_by_intron[k] += tot
-                    lr_sj_sum_by_intron[k] += tot
+    for dig_ref in long_digests:
+        dig = open_digest(dig_ref, load_rle=False, load_sjs=True, load_ends=False)
+        dig.accumulate_sjs(
+            tot_max_map=sj_max_by_intron,
+            tot_sum_map=sj_sum_by_intron,
+            whitelist_by_cs=gtf_introns_by_cs,
+        )
+        dig.accumulate_sjs(
+            tot_sum_map=lr_sj_sum_by_intron,
+            whitelist_by_cs=gtf_introns_by_cs,
+        )
+        del dig
+    del gtf_introns_by_cs
 
     def _tx_has_lr_chain_support(t: TranscriptModel) -> bool:
         if not long_digests or not t.is_multi_exon:
@@ -265,9 +296,13 @@ def prune_transcriptome_against_evidence(
         return len(t.introns) >= 2 or sum(vals) >= float(min_unique_sj_reads)
 
     ref_splice_idx = (
-        ReferenceSpliceIndex.build(reference_gtf, catalog_gtf)
-        if (filter_novel_splice_artifacts and (reference_gtf is not None or catalog_gtf is not None))
-        else None
+        ref_splice_index
+        if (filter_novel_splice_artifacts and ref_splice_index is not None)
+        else (
+            ReferenceSpliceIndex.build(reference_gtf, catalog_gtf)
+            if (filter_novel_splice_artifacts and (reference_gtf is not None or catalog_gtf is not None))
+            else None
+        )
     )
     fa_art = (
         pyfaidx.Fasta(str(fasta_path), as_raw=True, sequence_always_upper=True)

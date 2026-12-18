@@ -343,3 +343,111 @@ def test_gtf_to_junc_bed_deduplicates_shared_introns_into_2block_bed12(tmp_path:
     assert lines[1][5] == "+" and lines[1][9:] == ["2", "1,1", "0,301"]
     assert lines[2][:3] == ["chr1", "2199", "2501"]
     assert lines[2][5] == "-" and lines[2][9:] == ["2", "1,1", "0,301"]
+
+
+def test_lazy_digest_streaming_legacy_npz_compat_and_streamed_bins_tsv(tmp_path: Path):
+    """Verify LazyBamDigest selective loading, legacy sj_chroms npz compatibility, and streamed exon_bins TSV."""
+    import json
+    import pandas as pd
+    from annotcleaner.bam_digest import LazyBamDigest
+
+    gtf_p = tmp_path / "mini.gtf"
+    gtf_p.write_text(
+        'chr1\tGENCODE\ttranscript\t1001\t3400\t.\t+\t.\tgene_id "G1"; transcript_id "T1"; tag "MANE_Select";\n'
+        'chr1\tGENCODE\texon\t1001\t1300\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n'
+        'chr1\tGENCODE\texon\t2001\t2200\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n'
+        'chr1\tGENCODE\texon\t3001\t3400\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n',
+        encoding="utf-8",
+    )
+    tg = load_gtf(gtf_p)
+
+    rs = np.array([1000, 2000, 3000], dtype=np.int32)
+    re = np.array([1300, 2200, 3400], dtype=np.int32)
+    rv = np.array([35.0, 35.0, 35.0], dtype=np.float32)
+    rc = np.concatenate(([0.0], np.cumsum((re - rs).astype(np.float64) * rv)))
+    dig = SampleBamDigest(
+        sample_id="S_LAZY",
+        strandedness="reverse",
+        is_paired=True,
+        mean_read_length=100.0,
+        n_primary_reads=300,
+        rle_by_cs={
+            ("chr1", "+"): (rs, re, rv, rc),
+            ("chr2", "+"): (rs, re, rv, rc),
+        },
+        sj_table={
+            ("chr1", 1301, 2000, "+"): (75.0, 2.0),
+            ("chr1", 2201, 3000, "+"): (80.0, 0.0),
+            ("chr2", 501, 900, "-"): (12.0, 1.0),
+        },
+        end5_by_cs={},
+        end3_by_cs={},
+    )
+    new_npz = tmp_path / "new.digest.npz"
+    dig.save_npz(new_npz)
+
+    # Also write a legacy-format `.digest.npz` (using `sj_chroms`/`sj_starts` instead of `sj_keys`)
+    legacy_npz = tmp_path / "legacy.digest.npz"
+    sj_items = sorted(dig.sj_table.items())
+    legacy_meta = {
+        "sample_id": "S_LAZY",
+        "strandedness": "reverse",
+        "is_paired": True,
+        "mean_read_length": 100.0,
+        "n_primary_reads": 300,
+        "rle_keys": [["chr1", "+"], ["chr2", "+"]],
+        "e5_keys": [],
+        "e3_keys": [],
+        "sj_chroms": [k[0] for k, _ in sj_items],
+        "sj_strands": [k[3] for k, _ in sj_items],
+    }
+    np.savez_compressed(
+        legacy_npz,
+        rle_s_0=rs,
+        rle_e_0=re,
+        rle_v_0=rv,
+        rle_c_0=rc,
+        rle_s_1=rs,
+        rle_e_1=re,
+        rle_v_1=rv,
+        rle_c_1=rc,
+        sj_starts=np.array([k[1] for k, _ in sj_items], dtype=np.int32),
+        sj_ends=np.array([k[2] for k, _ in sj_items], dtype=np.int32),
+        sj_uniq=np.array([v[0] for _, v in sj_items], dtype=np.float64),
+        sj_mm=np.array([v[1] for _, v in sj_items], dtype=np.float64),
+        meta=np.array([json.dumps(legacy_meta)]),
+    )
+
+    for npz_p in (new_npz, legacy_npz):
+        lazy = LazyBamDigest(path=npz_p, sample_id="S_LAZY")
+        sj_only = lazy.load(load_rle=False, load_sjs=True, load_ends=False)
+        assert sj_only.rle_by_cs == {}
+        assert sj_only._sj_table is None  # Lazy dict not materialized!
+        assert sj_only.get_sj("chr1", 1301, 2000, "+") == (75.0, 2.0)
+        assert sj_only.get_sj("chr1", 9999, 10500, "+") == (0.0, 0.0)
+        reg_hits = list(sj_only.iter_sjs_in_region("chr1", "+", 1200, 2500))
+        assert reg_hits == [(1301, 2000, 75.0, 2.0)]
+
+        chr1_only = lazy.load(load_rle=True, load_sjs=True, load_ends=False, chrom_filter="chr1")
+        assert set(chr1_only.rle_by_cs.keys()) == {("chr1", "+")}
+        assert set(chr1_only.sj_by_cs.keys()) == {("chr1", "+")}
+
+    # Verify LazyBamDigest + stream_bins_tsv produces exact identical table to in-memory DataFrame
+    eb_mem = evaluate_cohort_intronic_background(tg, [dig], {"S_LAZY": "WT"})
+    stream_tsv = tmp_path / "streamed_bins.tsv"
+    eb_lazy = evaluate_cohort_intronic_background(
+        tg,
+        [LazyBamDigest(path=legacy_npz, sample_id="S_LAZY")],
+        {"S_LAZY": "WT"},
+        build_bins_df=False,
+        stream_bins_tsv=stream_tsv,
+    )
+    assert eb_lazy.exon_bins_df.empty
+    assert eb_lazy.gene_bins == eb_mem.gene_bins
+    df_streamed = pd.read_csv(stream_tsv, sep="\t")
+    pd.testing.assert_frame_equal(
+        df_streamed,
+        eb_mem.exon_bins_df,
+        check_dtype=False,
+        atol=1e-10,
+    )

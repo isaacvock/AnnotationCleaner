@@ -7,14 +7,32 @@ from dataclasses import dataclass, field
 import gzip
 import hashlib
 from pathlib import Path
+import re
+import sys
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 
 STRAND_ORDER = {"+": 0, "-": 1}
+_GID_RE = re.compile(r'gene_id\s+"([^"]+)"')
+_TID_RE = re.compile(r'transcript_id\s+"([^"]+)"')
+_STD_ATTR_RE = re.compile(r'([A-Za-z0-9_.-]+)\s+(?:"([^"]*)"|([^;\s"]+))\s*(?:;|$)')
 
 
 def _parse_gtf_attributes(attr_str: str) -> Tuple[Dict[str, str], List[str]]:
     """Parse GTF attribute column into a primary key->value dict plus all `tag` values."""
+    if "\\" not in attr_str and (' "' in attr_str or "=" not in attr_str):
+        attrs_fast: Dict[str, str] = {}
+        tags_fast: List[str] = []
+        for m in _STD_ATTR_RE.finditer(attr_str):
+            key = sys.intern(m.group(1))
+            val = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+            if key == "tag":
+                tags_fast.append(sys.intern(val))
+            elif key not in attrs_fast:
+                attrs_fast[key] = val
+        if attrs_fast or tags_fast:
+            return attrs_fast, tags_fast
+
     attrs: Dict[str, str] = {}
     tags: List[str] = []
     in_quotes = False
@@ -135,7 +153,7 @@ def _compute_cds_frames(
     return tuple(phases_tx)
 
 
-@dataclass
+@dataclass(slots=True)
 class TranscriptModel:
     """Lossless transcript record supporting terminal trimming/extension with automatic CDS/UTR projection."""
 
@@ -385,7 +403,7 @@ class TranscriptModel:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class GeneLocus:
     """Single-chromosome, single-strand gene locus owning one or more TranscriptModels."""
 
@@ -601,8 +619,8 @@ def load_gtf(
             if feat not in ("exon", "transcript", "CDS", "stop_codon", "gene"):
                 continue
 
-            chrom = parts[0]
-            strand = parts[6]
+            chrom = sys.intern(parts[0])
+            strand = sys.intern(parts[6])
             if drop_unstranded and strand not in ("+", "-"):
                 continue
             if chrom not in seen_chroms:
@@ -617,35 +635,54 @@ def load_gtf(
             if s1 < 1 or e1 < s1:
                 continue
 
-            attrs, tags = _parse_gtf_attributes(parts[8])
+            attr_col = parts[8]
+            if feat in ("exon", "CDS", "stop_codon"):
+                tm_m = _TID_RE.search(attr_col)
+                gm_m = _GID_RE.search(attr_col)
+                if tm_m is not None:
+                    fast_tid = tm_m.group(1)
+                    fast_gid = sys.intern(gm_m.group(1)) if gm_m is not None else fast_tid
+                    fast_key = (chrom, strand, fast_gid, fast_tid)
+                    if fast_key in tx_meta:
+                        if feat == "exon":
+                            tx_exons[fast_key].append((s1, e1))
+                        else:
+                            ph = int(parts[7]) if parts[7] in ("0", "1", "2") else 0
+                            tx_cds[fast_key].append((s1, e1, ph if feat == "CDS" else 0))
+                        continue
+
+            attrs, tags = _parse_gtf_attributes(attr_col)
             gid = attrs.get("gene_id", "").strip()
             tid = attrs.get("transcript_id", "").strip()
 
             if feat == "gene":
                 if gid:
-                    gname = attrs.get("gene_name", "")
-                    gbio = attrs.get("gene_type") or attrs.get("gene_biotype", "")
+                    gid = sys.intern(gid)
+                    gname = sys.intern(attrs.get("gene_name", ""))
+                    gbio = sys.intern(attrs.get("gene_type") or attrs.get("gene_biotype", ""))
                     gene_meta[(chrom, strand, gid)] = (gname, gbio)
                 continue
 
             if not tid:
                 continue
-            if not gid:
-                gid = tid
+            gid = sys.intern(gid if gid else tid)
 
             key = (chrom, strand, gid, tid)
             meta = tx_meta.get(key)
             if meta is None:
+                gb_raw = attrs.get("gene_type") or attrs.get("gene_biotype", "")
+                tb_raw = attrs.get("transcript_type") or attrs.get("transcript_biotype", "")
                 meta = {
-                    "source": parts[1] or "GTF",
-                    "gene_name": attrs.get("gene_name", ""),
-                    "gene_biotype": attrs.get("gene_type") or attrs.get("gene_biotype", ""),
+                    "source": sys.intern(parts[1] or "GTF"),
+                    "gene_name": sys.intern(attrs.get("gene_name", "")),
+                    "gene_biotype": sys.intern(gb_raw),
                     "transcript_name": attrs.get("transcript_name", ""),
-                    "transcript_biotype": attrs.get("transcript_type")
-                    or attrs.get("transcript_biotype", ""),
+                    "transcript_biotype": sys.intern(tb_raw),
                     "tags": list(tags),
                     "extra": {
-                        k: v for k, v in attrs.items() if k not in RESERVED_ATTR_KEYS
+                        sys.intern(k): v
+                        for k, v in attrs.items()
+                        if k not in RESERVED_ATTR_KEYS
                     },
                 }
                 tx_meta[key] = meta
@@ -656,21 +693,21 @@ def load_gtf(
                         if tg not in existing_tags:  # type: ignore[operator]
                             existing_tags.append(tg)  # type: ignore[union-attr]
                 if feat == "transcript":
-                    meta["source"] = parts[1] or meta["source"]
+                    meta["source"] = sys.intern(parts[1] or str(meta["source"]))
                     if attrs.get("gene_name") and not meta["gene_name"]:
-                        meta["gene_name"] = attrs["gene_name"]
+                        meta["gene_name"] = sys.intern(attrs["gene_name"])
                     gb = attrs.get("gene_type") or attrs.get("gene_biotype", "")
                     if gb and not meta["gene_biotype"]:
-                        meta["gene_biotype"] = gb
+                        meta["gene_biotype"] = sys.intern(gb)
                     if attrs.get("transcript_name"):
                         meta["transcript_name"] = attrs["transcript_name"]
                     tb = attrs.get("transcript_type") or attrs.get("transcript_biotype", "")
                     if tb:
-                        meta["transcript_biotype"] = tb
+                        meta["transcript_biotype"] = sys.intern(tb)
                     extra_d = meta["extra"]  # type: ignore[assignment]
                     for k, v in attrs.items():
                         if k not in RESERVED_ATTR_KEYS:
-                            extra_d[k] = v  # type: ignore[index]
+                            extra_d[sys.intern(k)] = v  # type: ignore[index]
 
             if feat == "exon":
                 tx_exons[key].append((s1, e1))
@@ -727,6 +764,10 @@ def load_gtf(
         )
         by_csg[(chrom, strand, raw_gid)].append(tm)
         all_raw_gids.add(raw_gid)
+
+    tx_exons.clear()
+    tx_cds.clear()
+    tx_meta.clear()
 
     # Partition distant same-ID transcripts (> locus_gap_bp) and disambiguate duplicate gene_ids across strands/chroms
     raw_loci_by_gid: Dict[str, List[Tuple[str, str, List[TranscriptModel]]]] = (

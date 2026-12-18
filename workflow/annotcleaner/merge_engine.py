@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pyfaidx
 
-from .bam_digest import SampleBamDigest
+from .bam_digest import DigestInput, open_digest
 from .cds_restore import restore_transcriptome_cds_and_metadata
 from .gtf_graph import (
     STRAND_ORDER,
@@ -244,8 +244,8 @@ def merge_sample_assemblies(
     guide_gtf: Optional[TranscriptomeGTF] = None,
     catalog_gtf: Optional[TranscriptomeGTF] = None,
     fasta_path: Optional[str | Path] = None,
-    short_digests: Sequence[SampleBamDigest] = (),
-    all_digests: Sequence[SampleBamDigest] = (),
+    short_digests: Sequence[DigestInput] = (),
+    all_digests: Sequence[DigestInput] = (),
     min_support: Optional[int | str] = "auto",
     path_mode: str = "shared",
     min_piece_support: int = 2,
@@ -300,29 +300,40 @@ def merge_sample_assemblies(
         guide_gtf, catalog_gtf if promote_from_catalog else None
     )
     sr_sj_max_uniq: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
-    for dig in short_digests:
-        for (c, js1, je1, st), (u_c, _) in dig.sj_table.items():
-            if st in ("+", "-"):
-                if u_c > sr_sj_max_uniq[(c, js1, je1, st)]:
-                    sr_sj_max_uniq[(c, js1, je1, st)] = u_c
-            else:
-                for sc in ("+", "-"):
-                    if u_c > sr_sj_max_uniq[(c, js1, je1, sc)]:
-                        sr_sj_max_uniq[(c, js1, je1, sc)] = u_c
+    if filter_splice_artifacts and short_digests:
+        rescue_min_u = float(max(1, int(min_short_read_sj_rescue)))
+        for dig_ref in short_digests:
+            dig = open_digest(dig_ref, load_rle=False, load_sjs=True, load_ends=False)
+            for (c, st), (s_arr, e_arr, u_arr, _) in dig.sj_by_cs.items():
+                mask = u_arr >= rescue_min_u
+                if not np.any(mask):
+                    continue
+                target_sts = (st,) if st in ("+", "-") else ("+", "-")
+                for js1, je1, u_c in zip(
+                    s_arr[mask].tolist(), e_arr[mask].tolist(), u_arr[mask].tolist()
+                ):
+                    for sc in target_sts:
+                        if u_c > sr_sj_max_uniq[(c, js1, je1, sc)]:
+                            sr_sj_max_uniq[(c, js1, je1, sc)] = u_c
+            del dig
 
     ev_digests = list(all_digests) if all_digests else list(short_digests)
     cohort_sj_max: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
     cohort_sj_sum: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
-    for dig in ev_digests:
-        for (c, js1, je1, st), (u_c, m_c) in dig.sj_table.items():
-            val = u_c + 0.5 * m_c
-            if st in ("+", "-"):
-                cohort_sj_max[(c, js1, je1, st)] = max(cohort_sj_max[(c, js1, je1, st)], val)
-                cohort_sj_sum[(c, js1, je1, st)] += val
-            else:
-                for sc in ("+", "-"):
-                    cohort_sj_max[(c, js1, je1, sc)] = max(cohort_sj_max[(c, js1, je1, sc)], val)
-                    cohort_sj_sum[(c, js1, je1, sc)] += val
+    if catalog_gtf is not None and promote_from_catalog and rescue_catalog_loci and ev_digests:
+        cat_wl: Dict[Tuple[str, str], Set[Tuple[int, int]]] = collections.defaultdict(set)
+        for ct in catalog_gtf.iter_transcripts():
+            if ct.is_multi_exon:
+                cat_wl[(ct.chrom, ct.strand)].update(ct.introns)
+        for dig_ref in ev_digests:
+            dig = open_digest(dig_ref, load_rle=False, load_sjs=True, load_ends=False)
+            dig.accumulate_sjs(
+                tot_max_map=cohort_sj_max,
+                tot_sum_map=cohort_sj_sum,
+                whitelist_by_cs=cat_wl,
+            )
+            del dig
+        del cat_wl
 
     fa_check = (
         pyfaidx.Fasta(str(fasta_path), as_raw=True, sequence_always_upper=True)
@@ -1063,10 +1074,22 @@ def merge_sample_assemblies(
                     if ev_digests:
                         s_arr = np.array([ct.start], dtype=np.int32)
                         e_arr = np.array([ct.end], dtype=np.int32)
-                        mean_rc = max(
-                            float(d.query_intervals_read_counts(ct.chrom, ct.strand, s_arr, e_arr)[0])
-                            for d in ev_digests
-                        )
+                        for d_ref in ev_digests:
+                            d_obj = open_digest(
+                                d_ref,
+                                load_rle=True,
+                                load_sjs=False,
+                                load_ends=False,
+                                chrom_filter=ct.chrom,
+                            )
+                            val_rc = float(
+                                d_obj.query_intervals_read_counts(
+                                    ct.chrom, ct.strand, s_arr, e_arr
+                                )[0]
+                            )
+                            if val_rc > mean_rc:
+                                mean_rc = val_rc
+                            del d_obj
                         if mean_rc < 5.0:
                             continue
                     rank = (1, mean_rc, mean_rc, ct.canonical_priority_key())

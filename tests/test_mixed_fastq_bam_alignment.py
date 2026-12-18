@@ -300,7 +300,7 @@ def test_validation_and_dryrun_for_mixed_fastq_and_bam_inputs(tmp_path: Path):
         text=True,
     )
     assert bad_val.returncode != 0
-    assert "must provide a 'bam' path, a 'fastq_1' path, or an 'sra_id'" in bad_val.stderr
+    assert "must provide a 'bam' path" in bad_val.stderr and "'fastq_1' path, or an 'sra_id'" in bad_val.stderr
     assert "cannot specify paired-end fastq_2" in bad_val.stderr
 
     # 2. Valid mixed BAM + short-read FASTQ + long-read FASTQ + 3'-end SE FASTQ cohort
