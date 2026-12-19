@@ -229,3 +229,188 @@ def test_pelt_changepoint_and_closed_loop_jcc_surgery_and_reporting(tmp_path: Pa
     )
     assert len(sum_df) == 3
     assert out_png.exists() and out_png.stat().st_size > 1000
+
+
+def _make_rle(intervals_0b_with_depth: list[tuple[int, int, float]]):
+    rs = np.array([x[0] for x in intervals_0b_with_depth], dtype=np.int32)
+    re = np.array([x[1] for x in intervals_0b_with_depth], dtype=np.int32)
+    rv = np.array([x[2] for x in intervals_0b_with_depth], dtype=np.float32)
+    areas = (re - rs).astype(np.float64) * rv.astype(np.float64)
+    rc = np.concatenate(([0.0], np.cumsum(areas)))
+    return (rs, re, rv, rc)
+
+
+def test_condition_specific_poison_exon_short_slivers_and_retained_introns(tmp_path: Path):
+    """Regression test modeled on SRSF2 (NMD poison cassette exon in SMG1i only) and NFYA (15-bp alt-SS disjoin slivers)."""
+    gtf_p = tmp_path / "merged_pre_prune.gtf"
+    gtf_p.write_text(
+        # --- Locus 1: SRSF2-like minus-strand gene with elevated intronic retention background ---
+        # Guide MANE Select (3 exons; retains 3'-UTR intron 1563..2060 in DMSO):
+        'chr17\tGENCODE\ttranscript\t1115\t4331\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "ENST_SRSF2_MANE"; cleaner_origin "guide"; tag "MANE_Select";\n'
+        'chr17\tGENCODE\texon\t1115\t2158\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "ENST_SRSF2_MANE";\n'
+        'chr17\tGENCODE\texon\t3154\t3464\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "ENST_SRSF2_MANE";\n'
+        'chr17\tGENCODE\texon\t3799\t4331\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "ENST_SRSF2_MANE";\n'
+        # SMG1i-specific 5-exon poison-exon isoform (104-bp cassette exon [2772, 2875] -> split into two 52-bp bins!):
+        'chr17\tAC\ttranscript\t1180\t4331\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel1"; cleaner_origin "stringtie_novel";\n'
+        'chr17\tAC\texon\t1180\t1562\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel1";\n'
+        'chr17\tAC\texon\t2061\t2158\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel1";\n'
+        'chr17\tAC\texon\t2772\t2875\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel1";\n'
+        'chr17\tAC\texon\t3154\t3464\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel1";\n'
+        'chr17\tAC\texon\t3799\t4331\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel1";\n'
+        # SMG1i 4-exon 3'-UTR-spliced isoform skipping the poison exon:
+        'chr17\tAC\ttranscript\t1180\t4331\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel2"; cleaner_origin "stringtie_novel";\n'
+        'chr17\tAC\texon\t1180\t1562\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel2";\n'
+        'chr17\tAC\texon\t2061\t2158\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel2";\n'
+        'chr17\tAC\texon\t3154\t3464\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel2";\n'
+        'chr17\tAC\texon\t3799\t4331\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.novel2";\n'
+        # Genuine unspliced retained-intron artifact bridging across CDS intron 3465..3798 at intronic noise depth:
+        'chr17\tAC\ttranscript\t1180\t4331\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.bogus_ri"; cleaner_origin "stringtie_novel";\n'
+        'chr17\tAC\texon\t1180\t1562\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.bogus_ri";\n'
+        'chr17\tAC\texon\t2061\t2158\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.bogus_ri";\n'
+        'chr17\tAC\texon\t3154\t4331\t.\t-\t.\tgene_id "G_SRSF2"; transcript_id "G_SRSF2.bogus_ri";\n'
+        # --- Locus 2: Low-PSI (4% PSI) poison exon whose base depth (120) is BELOW 2x intronic depth (90),
+        #     but confirmed by 80 split reads on BOTH flanking junctions in SMG1i ---
+        'chr17\tGENCODE\ttranscript\t10001\t14000\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_GUIDE"; cleaner_origin "guide"; tag "MANE_Select";\n'
+        'chr17\tGENCODE\texon\t10001\t10400\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_GUIDE";\n'
+        'chr17\tGENCODE\texon\t13601\t14000\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_GUIDE";\n'
+        'chr17\tAC\ttranscript\t10001\t14000\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_POISON"; cleaner_origin "stringtie_novel";\n'
+        'chr17\tAC\texon\t10001\t10400\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_POISON";\n'
+        'chr17\tAC\texon\t11801\t11910\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_POISON";\n'
+        'chr17\tAC\texon\t13601\t14000\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_POISON";\n'
+        # Cryptic 0.1% splice noise (2 reads vs 2000 gene reads) with intronic-level internal exon -> must be pruned!
+        'chr17\tAC\ttranscript\t10001\t14000\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_CRYPTIC"; cleaner_origin "catalog_promoted";\n'
+        'chr17\tAC\texon\t10001\t10400\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_CRYPTIC";\n'
+        'chr17\tAC\texon\t12501\t12620\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_CRYPTIC";\n'
+        'chr17\tAC\texon\t13601\t14000\t.\t+\t.\tgene_id "G_LOWPSI"; transcript_id "TX_LP_CRYPTIC";\n'
+        # --- Locus 3: NFYA-like gene with 15-bp disjoin sliver on constitutive internal exon [21001, 21135] ---
+        'chr17\tGENCODE\ttranscript\t20001\t25000\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_MANE"; cleaner_origin "guide"; tag "MANE_Select";\n'
+        'chr17\tGENCODE\texon\t20001\t20200\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_MANE";\n'
+        'chr17\tGENCODE\texon\t21001\t21135\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_MANE";\n'
+        'chr17\tGENCODE\texon\t22501\t22600\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_MANE";\n'
+        'chr17\tGENCODE\texon\t24501\t25000\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_MANE";\n'
+        # Dominant exon-skipping catalog isoform sharing [21001, 21135]:
+        'chr17\tGENCODE\ttranscript\t20001\t25000\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_SHORT"; cleaner_origin "catalog_promoted";\n'
+        'chr17\tGENCODE\texon\t20001\t20200\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_SHORT";\n'
+        'chr17\tGENCODE\texon\t21001\t21135\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_SHORT";\n'
+        'chr17\tGENCODE\texon\t24501\t25000\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_SHORT";\n'
+        # Unexpressed alt-3'-SS isoform starting at 21016 (creates a 15-bp sliver [21001, 21015]!):
+        'chr17\tGENCODE\ttranscript\t20001\t25000\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_UNEXP_ALT"; cleaner_origin "catalog_promoted";\n'
+        'chr17\tGENCODE\texon\t20001\t20200\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_UNEXP_ALT";\n'
+        'chr17\tGENCODE\texon\t21016\t21135\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_UNEXP_ALT";\n'
+        'chr17\tGENCODE\texon\t24501\t25000\t.\t+\t.\tgene_id "G_NFYA"; transcript_id "TX_NFYA_UNEXP_ALT";\n',
+        encoding="utf-8",
+    )
+
+    # DMSO: poison exon absent (only intronic depth=60 in 2158..3153); 3'-UTR exon 1114..2158 fully covered at 5000
+    rle_dmso_minus = _make_rle(
+        [
+            (1114, 2158, 5000.0),
+            (2158, 3153, 80.0),
+            (3153, 3464, 5200.0),
+            (3464, 3798, 40.0),
+            (3798, 4331, 5000.0),
+        ]
+    )
+    # SMG1i: poison exon [2771, 2875) has depth=2800 while flanking 3' intron [2158, 2771) has elevated depth=600
+    # (ratio = 4.67x, which previously failed coverage_floor=2.0 due to the 2.59x 52-bp bin penalty!)
+    rle_smg1i_minus = _make_rle(
+        [
+            (1114, 1562, 6500.0),
+            (1562, 2060, 1200.0),
+            (2060, 2158, 7200.0),
+            (2158, 2771, 600.0),
+            (2771, 2875, 2800.0),
+            (2875, 3153, 500.0),
+            (3153, 3464, 9000.0),
+            (3464, 3798, 60.0),
+            (3798, 4331, 8500.0),
+        ]
+    )
+    rle_plus_common = _make_rle(
+        [
+            # G_LOWPSI: intronic background = 90, low-PSI poison exon [11800, 11910) = 120 (< 2x!), cryptic [12500, 12620) = 90
+            (10000, 10400, 2500.0),
+            (10400, 11800, 90.0),
+            (11800, 11910, 120.0),
+            (11910, 13600, 90.0),
+            (13600, 14000, 2500.0),
+            # G_NFYA: uniform depth=25 across constitutive exons (including 15-bp sliver [21000, 21015)), intronic=0.2
+            (20000, 20200, 25.0),
+            (21000, 21135, 25.0),
+            (22500, 22600, 10.0),
+            (24500, 25000, 25.0),
+        ]
+    )
+
+    dig_dmso = SampleBamDigest(
+        sample_id="DMSO_sr",
+        strandedness="reverse",
+        is_paired=True,
+        mean_read_length=150.0,
+        n_primary_reads=100_000,
+        rle_by_cs={("chr17", "-"): rle_dmso_minus, ("chr17", "+"): rle_plus_common},
+        sj_table={
+            ("chr17", 2159, 3153, "-"): (4200.0, 0.0),
+            ("chr17", 3465, 3798, "-"): (4300.0, 0.0),
+            ("chr17", 10401, 13600, "+"): (2000.0, 0.0),
+            ("chr17", 20201, 21000, "+"): (40.0, 0.0),
+            ("chr17", 21136, 22500, "+"): (15.0, 0.0),
+            ("chr17", 22601, 24500, "+"): (15.0, 0.0),
+            ("chr17", 21136, 24500, "+"): (30.0, 0.0),
+        },
+    )
+    dig_smg1i = SampleBamDigest(
+        sample_id="SMG1i_sr",
+        strandedness="reverse",
+        is_paired=True,
+        mean_read_length=150.0,
+        n_primary_reads=100_000,
+        rle_by_cs={("chr17", "-"): rle_smg1i_minus, ("chr17", "+"): rle_plus_common},
+        sj_table={
+            ("chr17", 1563, 2060, "-"): (4700.0, 0.0),
+            ("chr17", 2159, 2771, "-"): (1900.0, 0.0),
+            ("chr17", 2876, 3153, "-"): (1850.0, 0.0),
+            ("chr17", 2159, 3153, "-"): (2675.0, 0.0),
+            ("chr17", 3465, 3798, "-"): (4300.0, 0.0),
+            ("chr17", 10401, 13600, "+"): (2000.0, 0.0),
+            ("chr17", 10401, 11800, "+"): (80.0, 0.0),
+            ("chr17", 11911, 13600, "+"): (82.0, 0.0),
+            ("chr17", 10401, 12500, "+"): (2.0, 0.0),
+            ("chr17", 12621, 13600, "+"): (2.0, 0.0),
+            ("chr17", 20201, 21000, "+"): (45.0, 0.0),
+            ("chr17", 21136, 22500, "+"): (18.0, 0.0),
+            ("chr17", 22601, 24500, "+"): (18.0, 0.0),
+            ("chr17", 21136, 24500, "+"): (35.0, 0.0),
+        },
+    )
+
+    pruned, audit_df, eb = prune_transcriptome_against_evidence(
+        load_gtf(gtf_p),
+        [dig_dmso, dig_smg1i],
+        {"DMSO_sr": "DMSO", "SMG1i_sr": "SMG1i"},
+        protect_guides=True,
+        unexpressed_genes="keep_all",
+    )
+
+    # 1. SRSF2 poison exon (novel1) + 3'-UTR-spliced (novel2) + guide MUST survive; bogus retained intron MUST be pruned
+    srsf2_kept = {t.transcript_id for t in pruned.genes["G_SRSF2"].transcripts}
+    assert srsf2_kept == {"ENST_SRSF2_MANE", "G_SRSF2.novel1", "G_SRSF2.novel2"}
+    ri_row = audit_df[audit_df["transcript_id"] == "G_SRSF2.bogus_ri"].iloc[0]
+    assert ri_row["action"] == "pruned"
+    assert ri_row["reason"] == "unsupported_internal_or_retained_intron"
+
+    # 2. Low-PSI (4%) junction-confirmed poison exon survives despite <2x intronic depth; 0.1% cryptic artifact is pruned
+    lowpsi_kept = {t.transcript_id for t in pruned.genes["G_LOWPSI"].transcripts}
+    assert lowpsi_kept == {"TX_LP_GUIDE", "TX_LP_POISON"}
+    cryp_row = audit_df[audit_df["transcript_id"] == "TX_LP_CRYPTIC"].iloc[0]
+    assert cryp_row["action"] == "pruned"
+    assert cryp_row["reason"] == "unsupported_internal_or_retained_intron"
+
+    # 3. NFYA 15-bp disjoin sliver [21001, 21015] has identical fold-over-intron ratio to [21016, 21135] and is supported!
+    nfya_bins = eb.exon_bins_df[eb.exon_bins_df["gene_id"] == "G_NFYA"]
+    sliver_bin = nfya_bins[(nfya_bins["start"] == 21001) & (nfya_bins["end"] == 21015)].iloc[0]
+    body_bin = nfya_bins[(nfya_bins["start"] == 21016)].iloc[0]
+    assert bool(sliver_bin["supported"]) is True
+    assert np.isclose(sliver_bin["max_cond_median_ratio"], body_bin["max_cond_median_ratio"], rtol=1e-4)
+    nfya_kept = {t.transcript_id for t in pruned.genes["G_NFYA"].transcripts}
+    assert nfya_kept == {"TX_NFYA_MANE", "TX_NFYA_SHORT"}

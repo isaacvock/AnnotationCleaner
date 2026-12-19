@@ -318,14 +318,14 @@ def evaluate_cohort_intronic_background(
         sample_ids_seen.append(dig.sample_id)
         rlen = max(35.0, float(dig.mean_read_length))
 
-        # 1. Query exonic bin counts & RPKs
+        # 1. Query exonic bin counts & width-unbiased RPKs (`e_reads = area / rlen` is already proportional to `e_widths`)
         e_reads = np.zeros(n_ebins, dtype=np.float64)
         for (chrom, strand), idx_arr in e_by_cs.items():
             e_reads[idx_arr] = dig.query_intervals_read_counts(
                 chrom, strand, e_starts_all[idx_arr], e_ends_all[idx_arr]
             )
-        e_eff_kb = (e_widths + (rlen - 1.0)) / 1000.0
-        e_rpk = e_reads / np.maximum(1e-6, e_eff_kb)
+        e_kb = np.maximum(1e-6, e_widths / 1000.0)
+        e_rpk = e_reads / e_kb
 
         # Max exonic RPK per gene (bins for gene `gi` are already contiguous at `[e_bounds[gi]:e_bounds[gi+1]]`)
         g_exon_max = np.zeros(n_genes, dtype=np.float64)
@@ -342,10 +342,11 @@ def evaluate_cohort_intronic_background(
                 i_reads[idx_arr] = dig.query_intervals_read_counts(
                     chrom, strand, i_starts_all[idx_arr], i_ends_all[idx_arr]
                 )
-            i_eff_kb = (i_widths + (rlen - 1.0)) / 1000.0
-            # +0.5 pseudocount stabilizes log-scale median/MAD on sparse introns
-            i_rpk = (i_reads + 0.5) / np.maximum(1e-6, i_eff_kb)
-            del i_reads
+            i_kb = np.maximum(1e-6, i_widths / 1000.0)
+            # Width-scaled pseudocount stabilizes log-scale median/MAD on sparse introns without inflating tiny <rlen introns
+            i_pseudo = 0.5 * (i_widths / np.maximum(i_widths, rlen))
+            i_rpk = (i_reads + i_pseudo) / i_kb
+            del i_reads, i_pseudo
 
             for gi in range(n_genes):
                 b0, b1 = int(i_bounds[gi]), int(i_bounds[gi + 1])
@@ -384,10 +385,8 @@ def evaluate_cohort_intronic_background(
 
         # 4. Empirical Bayes posterior intronic RPK per gene
         prior_log10 = slope * np.log10(np.maximum(1e-3, g_exon_max)) + intercept
-        mu_i = np.maximum(1e-4, g_intron_raw * ((g_intron_len_arr + (rlen - 1.0)) / 1000.0))
-        sig2 = (1.0 / (mu_i * ln10_sq)) + (
-            1.0 / (ln10_sq * ((disp_slope / mu_i) + disp_intercept))
-        )
+        mu_i = np.maximum(1e-4, g_intron_raw * (g_intron_len_arr / 1000.0))
+        sig2 = (((1.0 + disp_slope) / mu_i) + disp_intercept) / ln10_sq
         has_intron = (g_intron_len_arr > 0) & (g_intron_raw > 0)
         prior_prec = 1.0 / max(1e-6, prior_var)
         data_prec = 1.0 / np.maximum(1e-6, sig2)
@@ -405,15 +404,19 @@ def evaluate_cohort_intronic_background(
             intronic_rpk_post_map[(sid_cur, gid)] = float(g_rpk_post[gi])
 
         # 5. Per-exonic-bin NB upper-tail p-value and fold-over-intron ratio
+        # On short bins (`width < rlen`, e.g. cassette sub-bins or alt-splice disjoin slivers), each overlapping read
+        # contributes at most `width` bases, so effective distinct read count is `area / min(width, rlen)`.
+        eff_read_scale = rlen / np.maximum(1.0, np.minimum(e_widths, rlen))
+        e_obs_counts = e_reads * eff_read_scale
         bin_rpk_post = g_rpk_post[e_gene_idx]
-        mu_bin = np.maximum(1e-6, bin_rpk_post * e_eff_kb)
+        mu_bin = np.maximum(1e-6, bin_rpk_post * e_kb * eff_read_scale)
         size_bin = 1.0 / ((disp_slope / mu_bin) + disp_intercept)
         prob_bin = size_bin / (size_bin + mu_bin)
 
-        # Upper-tail P(X > floor(reads)) = sf(floor(reads)) for discrete count comparison
-        q_counts = np.floor(e_reads)
+        # Upper-tail P(X > floor(obs_counts)) = sf(floor(obs_counts) - 1) for discrete count comparison
+        q_counts = np.floor(e_obs_counts)
         pvals = nbinom.sf(q_counts - 1.0, size_bin, prob_bin)
-        pvals = np.where(e_reads <= 0.0, 1.0, np.clip(pvals, 1e-300, 1.0))
+        pvals = np.where(q_counts <= 0.0, 1.0, np.clip(pvals, 1e-300, 1.0))
 
         sample_pvals[s_idx, :] = pvals
         sample_ratios[s_idx, :] = e_rpk / np.maximum(1e-6, bin_rpk_post)
