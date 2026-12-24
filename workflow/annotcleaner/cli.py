@@ -54,6 +54,7 @@ from annotcleaner.structural_qc import (
     ReferenceSpliceIndex,
     classify_transcriptome_structure,
 )
+from annotcleaner.trim_engine import trim_reference_transcriptome
 from params import effective_minimap2_preset
 from refs import catalog_gtf_path, fasta_path
 
@@ -712,19 +713,115 @@ def cmd_finalize_stage2(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_trim_reference(args: argparse.Namespace) -> int:
+    """Execute strict 1-to-1 multi-modal power-gated terminal trimming (`route: trim_reference`)."""
+    cfg, rows, conds = _load_resolved_and_samples(args.configfile)
+    t_cfg = module_config(cfg, "terminal_trimming")
+    p_cfg = module_config(cfg, "pruning")
+
+    sr_rows = short_rna_samples(rows)
+    lr_rows = long_rna_samples(rows)
+    e5_rows = end_5p_samples(rows)
+    e3_rows = end_3p_samples(rows)
+
+    digest_dir = Path(args.digest_dir)
+    sr_digests = _lazy_digests(digest_dir, sr_rows)
+    lr_digests = _lazy_digests(digest_dir, lr_rows)
+    peak_cat = (
+        EndPeakCatalog.load_json(args.peaks_json)
+        if (args.peaks_json and Path(args.peaks_json).exists())
+        else None
+    )
+
+    orig_gtf = load_gtf(args.gtf)
+    if bool(t_cfg.get("enabled", True)):
+        trimmed_gtf, audit_df = trim_reference_transcriptome(
+            gtf=orig_gtf,
+            fasta_path=fasta_path(cfg),
+            sample_conditions=conds,
+            short_digests=sr_digests,
+            long_digests=lr_digests,
+            peak_catalog=peak_cat,
+            end_5p_sample_ids=[r["sample_id"] for r in e5_rows],
+            end_3p_sample_ids=[r["sample_id"] for r in e3_rows],
+            long_rna_sample_ids=[r["sample_id"] for r in lr_rows],
+            ends=str(t_cfg.get("ends", "auto")),
+            allow_extension=bool(t_cfg.get("allow_extension", False)),
+            min_end_seq_reads=int(t_cfg.get("min_end_seq_reads", 25)),
+            min_lr_end_reads=int(t_cfg.get("min_lr_end_reads", 10)),
+            min_proximal_sr_depth=float(t_cfg.get("min_proximal_sr_depth", 20.0)),
+            min_proximal_lr_depth=float(t_cfg.get("min_proximal_lr_depth", 10.0)),
+            min_trim_bp=int(t_cfg.get("min_trim_bp", 75)),
+            min_peak_trim_bp=int(t_cfg.get("min_peak_trim_bp", 25)),
+            min_retained_terminal_bp=int(t_cfg.get("min_retained_terminal_bp", 35)),
+            min_distal_peak_usage=float(t_cfg.get("min_distal_peak_usage", 0.15)),
+            min_step_drop_ratio=float(t_cfg.get("min_step_drop_ratio", 4.0)),
+            pelt_penalty=float(t_cfg.get("pelt_penalty", 12.0)),
+            short_read_utr_guard=bool(t_cfg.get("short_read_utr_guard", True)),
+            short_read_utr_guard_ratio=float(t_cfg.get("short_read_utr_guard_ratio", 0.35)),
+            exon_bin_size_bp=int(p_cfg.get("exon_bin_size_bp", t_cfg.get("exon_bin_size_bp", 100))),
+            intron_bin_size_bp=int(p_cfg.get("intron_bin_size_bp", t_cfg.get("intron_bin_size_bp", 300))),
+            fdr=float(p_cfg.get("fdr", t_cfg.get("fdr", 0.05))),
+            coverage_floor=float(p_cfg.get("coverage_floor", t_cfg.get("coverage_floor", 2.0))),
+            intronic_mad_factor=float(
+                p_cfg.get("intronic_mad_factor", t_cfg.get("intronic_mad_factor", 1.5))
+            ),
+        )
+    else:
+        trimmed_gtf = orig_gtf
+        audit_df = pd.DataFrame()
+
+    # Keep all original CDSs strictly intact (`cds_calling.enabled` defaults to false on trim_reference)
+    cfg_no_ab_initio = dict(cfg)
+    mods_copy = dict(cfg.get("modules") or {})
+    cds_copy = dict(mods_copy.get("cds_calling") or {})
+    cds_copy.setdefault("enabled", False)
+    cds_copy["ab_initio_novel"] = False
+    mods_copy["cds_calling"] = cds_copy
+    cfg_no_ab_initio["modules"] = mods_copy
+
+    trimmed_gtf, cds_df, struct_df = _run_cds_and_structural_qc(
+        cfg=cfg_no_ab_initio,
+        target_gtf=trimmed_gtf,
+        guide=orig_gtf,
+        catalog=None,
+        sr_digests=sr_digests,
+        peak_cat=peak_cat,
+        prepare_external_only=False,
+    )
+
+    trimmed_gtf.write_gtf(args.out_gtf, emit_utrs=True)
+    Path(args.out_audit).parent.mkdir(parents=True, exist_ok=True)
+    audit_df.to_csv(args.out_audit, sep="\t", index=False)
+    if args.out_cds_audit:
+        Path(args.out_cds_audit).parent.mkdir(parents=True, exist_ok=True)
+        cds_df.to_csv(args.out_cds_audit, sep="\t", index=False)
+    if args.out_structural_qc:
+        Path(args.out_structural_qc).parent.mkdir(parents=True, exist_ok=True)
+        struct_df.to_csv(args.out_structural_qc, sep="\t", index=False)
+    return 0
+
+
 def cmd_report_trajectory(args: argparse.Namespace) -> int:
     g0 = load_gtf(args.stage0_gtf)
-    g1 = load_gtf(args.stage1_gtf)
     g2 = load_gtf(args.stage2_gtf)
 
+    has_1 = bool(
+        args.stage1_gtf
+        and args.stage1_jcc
+        and Path(args.stage1_gtf).exists()
+        and Path(args.stage1_jcc).exists()
+    )
     has_1a = bool(
-        args.stage1a_gtf
+        has_1
+        and args.stage1a_gtf
         and args.stage1a_jcc
         and Path(args.stage1a_gtf).exists()
         and Path(args.stage1a_jcc).exists()
     )
     if has_1a:
         g1a = load_gtf(args.stage1a_gtf)
+        g1 = load_gtf(args.stage1_gtf)
         stage_tsvs = [
             ("stage0", "Stage 0: Initial Reference", args.stage0_jcc),
             ("stage1a", "Stage 1a: Pruned Reference", args.stage1a_jcc),
@@ -737,7 +834,8 @@ def cmd_report_trajectory(args: argparse.Namespace) -> int:
             "stage1": (g1.n_genes, g1.n_transcripts),
             "stage2": (g2.n_genes, g2.n_transcripts),
         }
-    else:
+    elif has_1:
+        g1 = load_gtf(args.stage1_gtf)
         if args.route == "prune_reference":
             s1_label = "Stage 1: Pruned Reference"
         elif args.route == "prune_then_augment":
@@ -752,6 +850,20 @@ def cmd_report_trajectory(args: argparse.Namespace) -> int:
         stage_counts = {
             "stage0": (g0.n_genes, g0.n_transcripts),
             "stage1": (g1.n_genes, g1.n_transcripts),
+            "stage2": (g2.n_genes, g2.n_transcripts),
+        }
+    else:
+        s2_label = (
+            "Final: Trimmed Reference"
+            if args.route == "trim_reference"
+            else "Stage 2: Final Cleaned"
+        )
+        stage_tsvs = [
+            ("stage0", "Stage 0: Initial Reference", args.stage0_jcc),
+            ("stage2", s2_label, args.stage2_jcc),
+        ]
+        stage_counts = {
+            "stage0": (g0.n_genes, g0.n_transcripts),
             "stage2": (g2.n_genes, g2.n_transcripts),
         }
 
@@ -863,13 +975,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--out-cds-audit", required=True)
     p_fin.add_argument("--out-structural-qc", required=True)
 
+    p_trm = sub.add_parser("trim-reference")
+    p_trm.add_argument("--configfile", required=True)
+    p_trm.add_argument("--gtf", required=True)
+    p_trm.add_argument("--digest-dir", required=True)
+    p_trm.add_argument("--out-gtf", required=True)
+    p_trm.add_argument("--out-audit", required=True)
+    p_trm.add_argument("--out-cds-audit", default=None)
+    p_trm.add_argument("--out-structural-qc", default=None)
+    p_trm.add_argument("--peaks-json", default=None)
+
     p_rep = sub.add_parser("report-trajectory")
     p_rep.add_argument("--stage0-gtf", required=True)
     p_rep.add_argument("--stage0-jcc", required=True)
     p_rep.add_argument("--stage1a-gtf", default=None)
     p_rep.add_argument("--stage1a-jcc", default=None)
-    p_rep.add_argument("--stage1-gtf", required=True)
-    p_rep.add_argument("--stage1-jcc", required=True)
+    p_rep.add_argument("--stage1-gtf", default=None)
+    p_rep.add_argument("--stage1-jcc", default=None)
     p_rep.add_argument("--stage2-gtf", required=True)
     p_rep.add_argument("--stage2-jcc", required=True)
     p_rep.add_argument("--route", required=True)
@@ -894,6 +1016,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "jcc-surgery": cmd_jcc_surgery,
         "prepare-td2-fasta": cmd_prepare_td2_fasta,
         "finalize-stage2": cmd_finalize_stage2,
+        "trim-reference": cmd_trim_reference,
         "report-trajectory": cmd_report_trajectory,
     }
     return dispatch[args.subcommand](args)

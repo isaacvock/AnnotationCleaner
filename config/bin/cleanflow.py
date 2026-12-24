@@ -63,11 +63,17 @@ ADAPTER_TOOL_KEYS = {
     "cutadapt": {"adapter_r1", "adapter_r2", "front_r1", "front_r2"},
 }
 
-ALLOWED_ROUTES = {"prune_reference", "augment_reference", "prune_then_augment"}
+ALLOWED_ROUTES = {
+    "prune_reference",
+    "augment_reference",
+    "prune_then_augment",
+    "trim_reference",
+}
 ALLOWED_ROLES = {"short_rna", "long_rna", "end_5p", "end_3p"}
 ALLOWED_STRANDS = {"reverse", "forward", "unstranded", "auto"}
 ALLOWED_QUANT_ENGINES = {"salmon_bam", "salmon_fastq", "kallisto"}
 ALLOWED_UNEXPRESSED_POLICIES = {"keep_canonical", "keep_all", "drop"}
+ALLOWED_TERMINAL_TRIM_ENDS = {"auto", "3p_only", "both"}
 ALLOWED_ASSEMBLY_MODES = {
     "auto",
     "short_only",
@@ -265,6 +271,39 @@ def _mod(config: Mapping[str, Any], name: str) -> dict[str, Any]:
 
 def module_enabled(config: Mapping[str, Any], name: str) -> bool:
     return bool(_mod(config, name).get("enabled", False))
+
+
+def _module_tri_state(
+    config: Mapping[str, Any], name: str, default: str = "false"
+) -> str:
+    mod = (config.get("modules") or {}).get(name)
+    if not isinstance(mod, Mapping) or "enabled" not in mod:
+        return default
+    val = mod.get("enabled")
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if val is None:
+        return "false"
+    s = str(val).strip().lower()
+    if s in {"true", "yes", "1", "on"}:
+        return "true"
+    if s in {"false", "no", "0", "off", ""}:
+        return "false"
+    if s == "auto":
+        return "auto"
+    return s
+
+
+def _jcc_evaluation_active(config: Mapping[str, Any], has_short_rna: bool) -> bool:
+    st = _module_tri_state(config, "jcc_evaluation", default="false")
+    return st == "true" or (st == "auto" and has_short_rna)
+
+
+def _quantification_active(config: Mapping[str, Any], has_short_rna: bool) -> bool:
+    if _jcc_evaluation_active(config, has_short_rna):
+        return True
+    st = _module_tri_state(config, "quantification", default="false")
+    return st == "true" or (st == "auto" and has_short_rna)
 
 
 def _resolve_ref_path(config: Mapping[str, Any], value: str | None) -> Path | None:
@@ -687,6 +726,8 @@ def required_tools(config: Mapping[str, Any], samples: list[dict[str, str]]) -> 
     trim_cfg = _effective_trimming_config(config)
     trim_on = bool(trim_cfg.get("enabled", True))
     t_tool = str(trim_cfg.get("tool") or "fastp").strip().lower()
+    sr_rows = _short_rna_samples(samples)
+    q_active = _quantification_active(config, bool(sr_rows))
 
     if _has_sra_samples(samples):
         tools.add("sra_tools")
@@ -695,11 +736,11 @@ def required_tools(config: Mapping[str, Any], samples: list[dict[str, str]]) -> 
         if trim_on and t_tool:
             tools.add(t_tool)
     elif (
-        module_enabled(config, "quantification")
+        q_active
         and str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
         in {"salmon_fastq", "kallisto"}
         and trim_on
-        and any(_sample_needs_alignment(r) for r in _short_rna_samples(samples))
+        and any(_sample_needs_alignment(r) for r in sr_rows)
     ):
         if t_tool:
             tools.add(t_tool)
@@ -712,14 +753,14 @@ def required_tools(config: Mapping[str, Any], samples: list[dict[str, str]]) -> 
         "prune_then_augment",
     }:
         tools.add("stringtie")
-    if module_enabled(config, "quantification"):
+    if q_active:
         eng = str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
         if eng in {"salmon_bam", "salmon_fastq"}:
             tools.add("salmon")
         elif eng == "kallisto":
             tools.add("kallisto")
     cds_mod = _mod(config, "cds_calling")
-    if bool(cds_mod.get("enabled", True)):
+    if config.get("route") != "trim_reference" and bool(cds_mod.get("enabled", True)):
         cds_eng = str(cds_mod.get("engine", "native") or "native").strip().lower()
         if cds_eng in {"orfanage", "orfanage_then_td2"}:
             tools.add("orfanage")
@@ -1032,14 +1073,29 @@ def validate_resolved_config(
 
     sr_rows = _short_rna_samples(samples)
     lr_rows = _long_rna_samples(samples)
+    has_sr = bool(sr_rows)
 
-    if module_enabled(config, "quantification") or module_enabled(config, "jcc_evaluation"):
-        if not sr_rows:
-            errors.append(
-                "At least one 'short_rna' sample is required when quantification or jcc_evaluation is enabled"
-            )
+    q_state = _module_tri_state(config, "quantification", default="false")
+    j_state = _module_tri_state(config, "jcc_evaluation", default="false")
+    if q_state not in {"true", "false", "auto"}:
+        errors.append(
+            f"modules.quantification.enabled must be auto, true, or false (got '{_mod(config, 'quantification').get('enabled')}')"
+        )
+    if j_state not in {"true", "false", "auto"}:
+        errors.append(
+            f"modules.jcc_evaluation.enabled must be auto, true, or false (got '{_mod(config, 'jcc_evaluation').get('enabled')}')"
+        )
 
-    if module_enabled(config, "quantification"):
+    if (q_state == "true" or j_state == "true") and not sr_rows:
+        errors.append(
+            "At least one 'short_rna' sample is required when quantification or jcc_evaluation is enabled"
+        )
+    if _jcc_evaluation_active(config, has_sr) and q_state == "false":
+        errors.append(
+            "modules.jcc_evaluation requires modules.quantification.enabled to be true or auto"
+        )
+
+    if _quantification_active(config, has_sr):
         q_eng = str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
         if q_eng not in ALLOWED_QUANT_ENGINES:
             errors.append(
@@ -1056,6 +1112,57 @@ def validate_resolved_config(
         config, "pruning"
     ):
         errors.append(f"Route '{route}' requires modules.pruning.enabled: true")
+
+    if route == "trim_reference":
+        tt_state = _module_tri_state(config, "terminal_trimming", default="true")
+        if tt_state != "true":
+            errors.append(
+                "Route 'trim_reference' requires modules.terminal_trimming.enabled: true"
+            )
+        if module_enabled(config, "assembly"):
+            errors.append(
+                "Route 'trim_reference' preserves fixed reference transcripts 1-to-1 and cannot enable modules.assembly"
+            )
+        if samples and not sr_rows and not lr_rows and not module_enabled(config, "end_calling"):
+            errors.append(
+                "Route 'trim_reference' with only end_5p/end_3p samples requires modules.end_calling.enabled: true"
+            )
+
+    tt_cfg = _mod(config, "terminal_trimming")
+    if tt_cfg and bool(tt_cfg.get("enabled", True)):
+        tt_ends = str(tt_cfg.get("ends", "auto") or "auto").strip().lower()
+        if tt_ends not in ALLOWED_TERMINAL_TRIM_ENDS:
+            errors.append(
+                f"terminal_trimming.ends must be one of {sorted(ALLOWED_TERMINAL_TRIM_ENDS)}, got '{tt_ends}'"
+            )
+        if "allow_extension" in tt_cfg and not isinstance(
+            tt_cfg.get("allow_extension"), bool
+        ):
+            errors.append("terminal_trimming.allow_extension must be true or false")
+        try:
+            if int(tt_cfg.get("min_trim_bp", 75)) < 1:
+                errors.append("terminal_trimming.min_trim_bp must be >= 1")
+        except (TypeError, ValueError):
+            errors.append("terminal_trimming.min_trim_bp must be an integer >= 1")
+        for depth_key, def_d in (
+            ("min_proximal_sr_depth", 20.0),
+            ("min_proximal_lr_depth", 10.0),
+        ):
+            try:
+                if float(tt_cfg.get(depth_key, def_d)) <= 0.0:
+                    errors.append(f"terminal_trimming.{depth_key} must be > 0")
+            except (TypeError, ValueError):
+                errors.append(f"terminal_trimming.{depth_key} must be a positive number")
+        try:
+            u_val = float(tt_cfg.get("min_distal_peak_usage", 0.15))
+            if not (0.0 < u_val <= 1.0):
+                errors.append(
+                    "terminal_trimming.min_distal_peak_usage must be in (0.0, 1.0]"
+                )
+        except (TypeError, ValueError):
+            errors.append(
+                "terminal_trimming.min_distal_peak_usage must be a float in (0.0, 1.0]"
+            )
 
     if module_enabled(config, "pruning"):
         unexp = str(
@@ -1530,6 +1637,7 @@ def command_explain(args: argparse.Namespace) -> int:
             f"Unknown explain topic '{args.topic}'. Expected a module name, 'reference', or 'tool <name>'."
         )
 
+    has_sr_explain = bool(_short_rna_samples(rows))
     used_tools = required_tools(resolved, rows)
     inactive_tools = sorted(set(meta["tool_files"]) - set(used_tools))
     enabled_mods = [
@@ -1546,7 +1654,12 @@ def command_explain(args: argparse.Namespace) -> int:
                 )
             )
         )
-        or (m != "isoseq_preprocess" and module_enabled(resolved, m))
+        or (m == "quantification" and _quantification_active(resolved, has_sr_explain))
+        or (m == "jcc_evaluation" and _jcc_evaluation_active(resolved, has_sr_explain))
+        or (
+            m not in {"isoseq_preprocess", "quantification", "jcc_evaluation"}
+            and module_enabled(resolved, m)
+        )
     ]
     if "isoseq_preprocess" not in enabled_mods and _has_isoseq_preprocess_samples(rows):
         enabled_mods.insert(0, "isoseq_preprocess")
@@ -1614,7 +1727,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--route",
         required=True,
-        help="Cleaning route (prune_reference, augment_reference, or prune_then_augment).",
+        help="Cleaning route (prune_reference, augment_reference, prune_then_augment, or trim_reference).",
     )
     p_init.add_argument("--recipe", required=True, help="Recipe name within the route.")
     p_init.add_argument("--genome", required=True, help="Reference genome slug (e.g. hg38).")

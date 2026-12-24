@@ -8,10 +8,11 @@ AnnotationCleaner is a Snakemake pipeline that builds or cleans a transcript iso
 
 Major additions and improvements in v2 include:
 
-1. **Three distinct cleaning strategies**:
+1. **Four distinct cleaning strategies**:
    - **Prune an existing comprehensive reference (`prune_reference`)**: Start from an off-the-shelf annotation like full GENCODE and remove isoforms whose unique splice junctions or unique exonic regions lack support above intronic pre-mRNA background across your biological conditions.
    - **Augment a minimal clean reference (`augment_reference`)**: Start from a high-confidence minimal reference (such as MANE Select or a strict primary-isoform GTF), assemble expressed isoforms with StringTie3 from short and/or long reads, and merge across samples while blocking multi-gene readthrough chimeras.
    - **Prune a comprehensive reference, then augment (`prune_then_augment`)**: Start from a comprehensive reference (such as full GENCODE), prune unsupported isoforms and silent-gene noise first, and pass the expressed pruned annotation to StringTie3 (`-G`) to discover novel isoforms without bloating StringTie's guide graph—automatically promoting any re-assembled reference splice chains back to their official IDs and verified `CDS`.
+   - **Trim terminal UTRs on a fixed reference (`trim_reference`)**: Start from a 1-isoform-per-gene or fixed reference (such as MANE Select) and strictly preserve 100% of genes, transcript IDs, splice chains, and `CDS` coordinates—trimming terminal 3' UTRs (and 5' UTRs when orthogonal 5'-end evidence is provided) inward only on well-powered genes using short-read, long-read, and/or 5'/3'-end sequencing while leaving low-coverage and full-length isoforms untouched.
 2. **Three-stage JCC scoring and automated post-hoc refinement**: Uses [`fastJCC`](https://github.com/isaacvock/fastJCC) to score Junction Coverage Compatibility (JCC) on (a) your initial reference, (b) the pruned or StringTie-augmented annotation, and (c) the final annotation after targeted cleanup of UTR overextensions and discordant isoforms—only keeping post-hoc edits at loci where compatibility improves.
 3. **5'-end, 3'-end, and optional long-read 3'-end calling**: Supply dedicated 5'-end (e.g., CAGE, STRIPE-seq, RAMPAGE) and/or 3'-end (e.g., QuantSeq, 3'-READS, PAS-seq) libraries—or optionally use poly(A)/PAS-validated long-read 3' ends with chemistry-specific rules (`ont_drna`, `isoseq`, `ont_cdna`, or `use_long_read_ends: false` to disable)—to anchor transcript ends and annotate alternative TSS/APA isoforms without truncating long distal 3' UTRs supported by short reads.
 4. **Built-in CDS calling, structural isoform classification, and splice-artifact filtering**: Calls coding sequences (`CDS` + UTRs + 50-nt NMD status) on novel isoforms via a self-contained 4-tier caller by default—or optionally via [`ORFanage`](https://github.com/alevar/ORFanage) and/or [`TD2`](https://github.com/Markusjsommer/TD2)—screens novel junctions for RT-switching, micro-intron, and non-canonical splice artifacts, rescues expressed `catalog_gtf` loci when assembled transfrags are fragmented, and writes a full SQANTI3-style structural classification table.
@@ -93,7 +94,7 @@ You can either run directly inside a cloned `AnnotationCleaner` repository or co
 
 Rather than putting every possible option for every workflow into one giant `config.yaml`, AnnotationCleaner includes a small configuration helper (`config/bin/cleanflow.py`) that generates a clean set of editable config files for the specific strategy you want to run.
 
-First, pick one of the three cleaning routes and a matching recipe:
+First, pick one of the four cleaning routes and a matching recipe:
 
 | Route | Recipe | Starting `gtf` | When to Use |
 | :--- | :--- | :--- | :--- |
@@ -105,6 +106,9 @@ First, pick one of the three cleaning routes and a matching recipe:
 | `prune_then_augment` | `prune_augment_sr` | Full GENCODE / Ensembl | Prune unsupported isoforms from a comprehensive reference first, then augment expressed loci with short-read StringTie3 and `fastJCC` cleanup. |
 | `prune_then_augment` | `prune_augment_lr_or_mix` | Full GENCODE / Ensembl | Prune a comprehensive reference using pooled short/long evidence, then augment with long-read (`-L`) or paired (`--mix`) StringTie3 and `fastJCC` cleanup. |
 | `prune_then_augment` | `prune_augment_multimodal` | Full GENCODE / Ensembl | Prune a comprehensive reference, then run full multimodal StringTie3 augmentation with short/long RNA-seq, 5'/3'-end calling, and `fastJCC` cleanup. |
+| `trim_reference` | `mane_sr` | MANE / fixed 1-isoform GTF | Strictly preserve all transcripts, splice chains, and `CDS`s 1-to-1; trim well-powered overextended 3' UTRs using short-read RNA-seq + 2-stage `fastJCC` QC. |
+| `trim_reference` | `mane_lr_or_mix` | MANE / fixed 1-isoform GTF | Strictly 1-to-1 UTR trimming using long-read RNA-seq alone or paired with short-read RNA-seq (with short-read distal-3'-UTR guard). |
+| `trim_reference` | `mane_multimodal` | MANE / fixed 1-isoform GTF | Strictly 1-to-1 UTR trimming combining any subset of 5'-end, 3'-end, long-read, and/or short-read sequencing evidence. |
 
 You can list all routes and recipes from the terminal at any time:
 
@@ -113,6 +117,7 @@ python config/bin/cleanflow.py list routes
 python config/bin/cleanflow.py list recipes --route prune_reference
 python config/bin/cleanflow.py list recipes --route augment_reference
 python config/bin/cleanflow.py list recipes --route prune_then_augment
+python config/bin/cleanflow.py list recipes --route trim_reference
 ```
 
 Initializing a run:

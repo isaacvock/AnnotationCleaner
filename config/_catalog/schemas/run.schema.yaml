@@ -12,3 +12,4 @@ allowed_routes:
   - prune_reference
   - augment_reference
   - prune_then_augment
+  - trim_reference

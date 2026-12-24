@@ -9,6 +9,9 @@ from params import (
     effective_trimming_config,
     isoseq_preprocess_explicitly_disabled,
     isoseq_preprocess_module_config,
+    jcc_evaluation_active,
+    module_tri_state,
+    quantification_active,
     trimming_enabled,
     trimming_tool,
 )
@@ -41,11 +44,17 @@ from samples import (
     units_by_sample,
 )
 
-ALLOWED_ROUTES = {"prune_reference", "augment_reference", "prune_then_augment"}
+ALLOWED_ROUTES = {
+    "prune_reference",
+    "augment_reference",
+    "prune_then_augment",
+    "trim_reference",
+}
 ALLOWED_ROLES = {"short_rna", "long_rna", "end_5p", "end_3p"}
 ALLOWED_STRANDS = {"reverse", "forward", "unstranded", "auto"}
 ALLOWED_QUANT_ENGINES = {"salmon_bam", "salmon_fastq", "kallisto"}
 ALLOWED_UNEXPRESSED_POLICIES = {"keep_canonical", "keep_all", "drop"}
+ALLOWED_TERMINAL_TRIM_ENDS = {"auto", "3p_only", "both"}
 ALLOWED_ASSEMBLY_MODES = {
     "auto",
     "short_only",
@@ -80,6 +89,8 @@ def _enabled(config: dict[str, Any], name: str) -> bool:
 
 def required_tools(config: dict[str, Any], samples: list[dict[str, str]]) -> list[str]:
     tools = {"samtools"}
+    sr_rows = short_rna_samples(samples)
+    q_active = quantification_active(config, bool(sr_rows))
     if has_sra_samples(samples):
         tools.add("sra_tools")
     if short_align_samples(samples):
@@ -89,11 +100,11 @@ def required_tools(config: dict[str, Any], samples: list[dict[str, str]]) -> lis
             if t_tool:
                 tools.add(t_tool)
     elif (
-        _enabled(config, "quantification")
+        q_active
         and str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
         in {"salmon_fastq", "kallisto"}
         and trimming_enabled(config)
-        and any(sample_needs_alignment(r) for r in short_rna_samples(samples))
+        and any(sample_needs_alignment(r) for r in sr_rows)
     ):
         t_tool = trimming_tool(config)
         if t_tool:
@@ -107,14 +118,14 @@ def required_tools(config: dict[str, Any], samples: list[dict[str, str]]) -> lis
         "prune_then_augment",
     }:
         tools.add("stringtie")
-    if _enabled(config, "quantification"):
+    if q_active:
         eng = str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
         if eng in {"salmon_bam", "salmon_fastq"}:
             tools.add("salmon")
         elif eng == "kallisto":
             tools.add("kallisto")
     cds_mod = _mod(config, "cds_calling")
-    if bool(cds_mod.get("enabled", True)):
+    if config.get("route") != "trim_reference" and bool(cds_mod.get("enabled", True)):
         cds_eng = str(cds_mod.get("engine", "native") or "native").strip().lower()
         if cds_eng in {"orfanage", "orfanage_then_td2"}:
             tools.add("orfanage")
@@ -436,14 +447,29 @@ def validate_resolved_config(
 
     sr_rows = short_rna_samples(samples)
     lr_rows = long_rna_samples(samples)
+    has_sr = bool(sr_rows)
 
-    if _enabled(config, "quantification") or _enabled(config, "jcc_evaluation"):
-        if not sr_rows:
-            errors.append(
-                "At least one 'short_rna' sample is required when quantification or jcc_evaluation is enabled"
-            )
+    q_state = module_tri_state(config, "quantification", default="false")
+    j_state = module_tri_state(config, "jcc_evaluation", default="false")
+    if q_state not in {"true", "false", "auto"}:
+        errors.append(
+            f"modules.quantification.enabled must be auto, true, or false (got '{_mod(config, 'quantification').get('enabled')}')"
+        )
+    if j_state not in {"true", "false", "auto"}:
+        errors.append(
+            f"modules.jcc_evaluation.enabled must be auto, true, or false (got '{_mod(config, 'jcc_evaluation').get('enabled')}')"
+        )
 
-    if _enabled(config, "quantification"):
+    if (q_state == "true" or j_state == "true") and not sr_rows:
+        errors.append(
+            "At least one 'short_rna' sample is required when quantification or jcc_evaluation is enabled"
+        )
+    if jcc_evaluation_active(config, has_sr) and q_state == "false":
+        errors.append(
+            "modules.jcc_evaluation requires modules.quantification.enabled to be true or auto"
+        )
+
+    if quantification_active(config, has_sr):
         q_eng = str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
         if q_eng not in ALLOWED_QUANT_ENGINES:
             errors.append(
@@ -460,6 +486,57 @@ def validate_resolved_config(
         config, "pruning"
     ):
         errors.append(f"Route '{route}' requires modules.pruning.enabled: true")
+
+    if route == "trim_reference":
+        tt_state = module_tri_state(config, "terminal_trimming", default="true")
+        if tt_state != "true":
+            errors.append(
+                "Route 'trim_reference' requires modules.terminal_trimming.enabled: true"
+            )
+        if _enabled(config, "assembly"):
+            errors.append(
+                "Route 'trim_reference' preserves fixed reference transcripts 1-to-1 and cannot enable modules.assembly"
+            )
+        if samples and not sr_rows and not lr_rows and not _enabled(config, "end_calling"):
+            errors.append(
+                "Route 'trim_reference' with only end_5p/end_3p samples requires modules.end_calling.enabled: true"
+            )
+
+    tt_cfg = _mod(config, "terminal_trimming")
+    if tt_cfg and bool(tt_cfg.get("enabled", True)):
+        tt_ends = str(tt_cfg.get("ends", "auto") or "auto").strip().lower()
+        if tt_ends not in ALLOWED_TERMINAL_TRIM_ENDS:
+            errors.append(
+                f"terminal_trimming.ends must be one of {sorted(ALLOWED_TERMINAL_TRIM_ENDS)}, got '{tt_ends}'"
+            )
+        if "allow_extension" in tt_cfg and not isinstance(
+            tt_cfg.get("allow_extension"), bool
+        ):
+            errors.append("terminal_trimming.allow_extension must be true or false")
+        try:
+            if int(tt_cfg.get("min_trim_bp", 75)) < 1:
+                errors.append("terminal_trimming.min_trim_bp must be >= 1")
+        except (TypeError, ValueError):
+            errors.append("terminal_trimming.min_trim_bp must be an integer >= 1")
+        for depth_key, def_d in (
+            ("min_proximal_sr_depth", 20.0),
+            ("min_proximal_lr_depth", 10.0),
+        ):
+            try:
+                if float(tt_cfg.get(depth_key, def_d)) <= 0.0:
+                    errors.append(f"terminal_trimming.{depth_key} must be > 0")
+            except (TypeError, ValueError):
+                errors.append(f"terminal_trimming.{depth_key} must be a positive number")
+        try:
+            u_val = float(tt_cfg.get("min_distal_peak_usage", 0.15))
+            if not (0.0 < u_val <= 1.0):
+                errors.append(
+                    "terminal_trimming.min_distal_peak_usage must be in (0.0, 1.0]"
+                )
+        except (TypeError, ValueError):
+            errors.append(
+                "terminal_trimming.min_distal_peak_usage must be a float in (0.0, 1.0]"
+            )
 
     if _enabled(config, "pruning"):
         unexp = str(

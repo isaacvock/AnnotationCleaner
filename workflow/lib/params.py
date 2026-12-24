@@ -769,3 +769,35 @@ def render_isoseq_refine_args(config: Mapping[str, Any]) -> str:
     if extra:
         args.append(extra)
     return " ".join(args)
+
+
+def module_tri_state(config: Mapping[str, Any], name: str, default: str = "false") -> str:
+    """Normalize a module's `enabled` setting to `'true'`, `'false'`, `'auto'`, or raw invalid lowercase string."""
+    mod = (config.get("modules") or {}).get(name)
+    if not isinstance(mod, Mapping) or "enabled" not in mod:
+        return default
+    val = mod.get("enabled")
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if val is None:
+        return "false"
+    s = str(val).strip().lower()
+    if s in {"true", "yes", "1", "on"}:
+        return "true"
+    if s in {"false", "no", "0", "off", ""}:
+        return "false"
+    if s == "auto":
+        return "auto"
+    return s
+
+
+def jcc_evaluation_active(config: Mapping[str, Any], has_short_rna: bool) -> bool:
+    st = module_tri_state(config, "jcc_evaluation", default="false")
+    return st == "true" or (st == "auto" and has_short_rna)
+
+
+def quantification_active(config: Mapping[str, Any], has_short_rna: bool) -> bool:
+    if jcc_evaluation_active(config, has_short_rna):
+        return True
+    st = module_tri_state(config, "quantification", default="false")
+    return st == "true" or (st == "auto" and has_short_rna)

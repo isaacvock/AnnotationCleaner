@@ -52,6 +52,7 @@ WORKFLOW_ASSETS = [
     "rules/routes/prune_reference.smk",
     "rules/routes/augment_reference.smk",
     "rules/routes/prune_then_augment.smk",
+    "rules/routes/trim_reference.smk",
     "lib/__init__.py",
     "lib/config.py",
     "lib/samples.py",
@@ -67,6 +68,7 @@ WORKFLOW_ASSETS = [
     "annotcleaner/end_caller.py",
     "annotcleaner/end_attribution.py",
     "annotcleaner/prune_engine.py",
+    "annotcleaner/trim_engine.py",
     "annotcleaner/jcc_surgery.py",
     "annotcleaner/structural_qc.py",
     "annotcleaner/reporting.py",
@@ -115,8 +117,10 @@ from params import (
     cds_calling_engine,
     configured_star_sa_nbases,
     effective_minimap2_preset,
+    jcc_evaluation_active,
     minimap2_preset_slug,
     orfanage_binary,
+    quantification_active,
     render_fastp_args,
     render_minimap2_align_args,
     render_minimap2_index_args,
@@ -268,7 +272,10 @@ STAGE_GTF_MAP = {
 QUANT_ENGINE = str(
     module_config(config, "quantification").get("engine", "salmon_bam")
 ).lower()
-CDS_ENGINE = cds_calling_engine(config)
+HAS_SHORT_RNA = len(SHORT_RNA_IDS) > 0
+QUANT_ACTIVE = quantification_active(config, HAS_SHORT_RNA)
+JCC_EVAL_ACTIVE = jcc_evaluation_active(config, HAS_SHORT_RNA)
+CDS_ENGINE = "native" if ROUTE == "trim_reference" else cds_calling_engine(config)
 
 END_USE_LR = bool(module_config(config, "end_calling").get("use_long_read_ends", True))
 END_DIGEST_SAMPLE_IDS = sorted(
@@ -339,17 +346,39 @@ def sample_sj_path(sample_id: str) -> str:
     return f"{RESULTS_DIR}/cache/bam_digest/{sample_id}.sj.tsv"
 
 
-PIPELINE_TARGETS = [
-    STAGE0_GTF,
-    STAGE1_GTF,
-    STAGE2_GTF,
-    f"{RESULTS_DIR}/audit/stage2_surgery_audit.tsv",
-    f"{RESULTS_DIR}/audit/cds_calling_audit.tsv",
-    f"{RESULTS_DIR}/audit/structural_classification.tsv",
-    f"{RESULTS_DIR}/jcc/jcc_trajectory_summary.tsv",
-    f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
-    f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png",
-]
+if ROUTE == "trim_reference":
+    PIPELINE_TARGETS = [
+        STAGE0_GTF,
+        STAGE2_GTF,
+        f"{RESULTS_DIR}/audit/trim_reference_audit.tsv",
+        f"{RESULTS_DIR}/audit/cds_calling_audit.tsv",
+        f"{RESULTS_DIR}/audit/structural_classification.tsv",
+    ]
+    if JCC_EVAL_ACTIVE:
+        PIPELINE_TARGETS.extend(
+            [
+                f"{RESULTS_DIR}/jcc/jcc_trajectory_summary.tsv",
+                f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
+                f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png",
+            ]
+        )
+else:
+    PIPELINE_TARGETS = [
+        STAGE0_GTF,
+        STAGE1_GTF,
+        STAGE2_GTF,
+        f"{RESULTS_DIR}/audit/stage2_surgery_audit.tsv",
+        f"{RESULTS_DIR}/audit/cds_calling_audit.tsv",
+        f"{RESULTS_DIR}/audit/structural_classification.tsv",
+    ]
+    if JCC_EVAL_ACTIVE:
+        PIPELINE_TARGETS.extend(
+            [
+                f"{RESULTS_DIR}/jcc/jcc_trajectory_summary.tsv",
+                f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
+                f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png",
+            ]
+        )
 if ROUTE == "prune_then_augment":
     PIPELINE_TARGETS.extend(
         [
@@ -388,7 +417,8 @@ if has_isoseq_preprocess_samples(SAMPLES):
 if ALIGN_TRIM_SHORT and (
     SHORT_ALIGN_IDS
     or (
-        QUANT_ENGINE in {"salmon_fastq", "kallisto"}
+        QUANT_ACTIVE
+        and QUANT_ENGINE in {"salmon_fastq", "kallisto"}
         and any(sample_needs_alignment(r) for r in SHORT_RNA_ROWS)
     )
 ):
@@ -404,8 +434,12 @@ elif ROUTE == "augment_reference":
     include: workflow_file("rules/routes/augment_reference.smk")
 elif ROUTE == "prune_then_augment":
     include: workflow_file("rules/routes/prune_then_augment.smk")
+elif ROUTE == "trim_reference":
+    include: workflow_file("rules/routes/trim_reference.smk")
 else:
     raise ValueError(f"Unsupported route: {ROUTE}")
 
-include: workflow_file("rules/common/quantify.smk")
-include: workflow_file("rules/common/jcc_eval.smk")
+if QUANT_ACTIVE:
+    include: workflow_file("rules/common/quantify.smk")
+if JCC_EVAL_ACTIVE or ROUTE != "trim_reference":
+    include: workflow_file("rules/common/jcc_eval.smk")

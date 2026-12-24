@@ -1,0 +1,131 @@
+# Route D recipe: Trim terminal UTRs on a fixed 1-isoform-per-gene reference (e.g. MANE Select)
+# using long-read RNA-seq (ONT dRNA, PacBio Iso-Seq/Kinnex, ONT cDNA) alone or combined with
+# short-read RNA-seq (with short-read distal-3'-UTR guard against cDNA length dropout).
+schema_version: 2
+
+created_from:
+  route: trim_reference
+  recipe: mane_lr_or_mix
+  version: 1
+
+project:
+  name: example_project
+  run_name: "{{RUN_NAME}}"
+
+route: trim_reference
+samples: config/samples/{{RUN_NAME}}.tsv
+reference: config/references/{{GENOME}}.yaml
+results_dir: results/{{RUN_NAME}}
+seed: 42
+
+modules:
+  isoseq_preprocess:
+    # Auto-runs [pbccs --chunk] -> [skera] -> lima -> isoseq refine when pacbio_bam or pacbio_stage is set
+    enabled: auto
+    ccs_chunks: 8
+    ccs_min_rq: 0.99
+    primers_fasta: auto
+    kinnex_adapters_fasta: auto
+    require_polya: true
+    min_polya_length: 20
+
+  trimming:
+    enabled: true
+    tool: fastp
+    adapters:
+      mode: auto
+      read1:
+      read2:
+
+  alignment:
+    short_aligner: star
+    long_aligner: minimap2
+    long_read_preset: auto
+    use_splice_guide: true
+    splice_guide_source: auto
+
+  end_calling:
+    enabled: true
+    use_long_read_ends: true
+    # Chemistry-specific poly(A)-verified 3'-end rules: auto | ont_drna | isoseq | ont_cdna
+    long_read_chemistry: auto
+    use_long_read_5p_ends: false
+    five_prime:
+      coverage_cutoff: 5
+      cluster_distance_bp: 50
+      min_cluster_reads: 20
+      min_fraction_usage: 0.05
+      gene_extension_bp: 1000
+      false_tso_ggg_len: 4
+    three_prime:
+      coverage_cutoff: 5
+      cluster_distance_bp: 100
+      min_cluster_reads: 25
+      min_lr_cluster_reads: 5
+      min_fraction_usage: 0.05
+      gene_extension_bp: 5000
+      false_polya_len: 7
+      require_cpa_motif: false
+
+  assembly:
+    enabled: false
+
+  terminal_trimming:
+    enabled: true
+    ends: auto
+    allow_extension: false
+    min_end_seq_reads: 25
+    min_lr_end_reads: 10
+    min_proximal_sr_depth: 20.0
+    min_proximal_lr_depth: 10.0
+    min_trim_bp: 75
+    min_peak_trim_bp: 25
+    min_retained_terminal_bp: 35
+    min_distal_peak_usage: 0.15
+    min_step_drop_ratio: 4.0
+    pelt_penalty: 12.0
+    short_read_utr_guard: true
+    short_read_utr_guard_ratio: 0.35
+    exon_bin_size_bp: 100
+    intron_bin_size_bp: 300
+    fdr: 0.05
+    coverage_floor: 2.0
+    intronic_mad_factor: 1.5
+
+  quantification:
+    # `auto` runs 2-stage Salmon + fastJCC QC when short_rna samples are present and skips it on long_rna-only runs
+    enabled: auto
+    engine: salmon_bam
+
+  jcc_evaluation:
+    enabled: auto
+    effect_gamma: 0.20
+    hard_effect_gamma: 0.40
+    mm_frac_threshold: 0.25
+    min_overhang: 3
+    block_size: 4
+    max_train_genes: 200
+    plot: true
+
+  cds_calling:
+    enabled: false
+
+resources:
+  sra_tools: {threads: 8, mem_mb: 8000, runtime_min: 240}
+  pacbio_sra_bam: {threads: 4, mem_mb: 8000, runtime_min: 240}
+  pbccs: {threads: 12, mem_mb: 16000, runtime_min: 240}
+  isoseq_refine: {threads: 8, mem_mb: 16000, runtime_min: 120}
+  fastp: {threads: 8, mem_mb: 8000, runtime_min: 120}
+  cutadapt: {threads: 8, mem_mb: 8000, runtime_min: 120}
+  star_index: {threads: 16, mem_mb: 48000, runtime_min: 240}
+  star: {threads: 16, mem_mb: 48000, runtime_min: 240}
+  minimap2_index: {threads: 8, mem_mb: 24000, runtime_min: 120}
+  minimap2: {threads: 12, mem_mb: 24000, runtime_min: 240}
+  samtools_sort: {threads: 8, mem_mb: 16000, runtime_min: 180}
+  samtools_collate: {threads: 8, mem_mb: 16000, runtime_min: 180}
+  bam_digest: {threads: 8, mem_mb: 16000, runtime_min: 180}
+  end_calling: {threads: 4, mem_mb: 12000, runtime_min: 120}
+  terminal_trimming: {threads: 4, mem_mb: 16000, runtime_min: 120}
+  salmon: {threads: 8, mem_mb: 16000, runtime_min: 180}
+  kallisto: {threads: 8, mem_mb: 16000, runtime_min: 180}
+  fastjcc: {threads: 8, mem_mb: 16000, runtime_min: 120}
