@@ -1,7 +1,10 @@
 rule route_a_prune_reference_stage1:
     input:
         gtf=STAGE0_GTF,
-        digests=[f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz" for sid in SHORT_RNA_IDS],
+        digests=[
+            f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz"
+            for sid in sorted(set(SHORT_RNA_IDS) | set(LONG_RNA_IDS))
+        ],
         peaks=([PEAKS_CATALOG_JSON] if END_CALLING_ACTIVE else [])
     output:
         gtf=STAGE1_GTF,
@@ -12,7 +15,7 @@ rule route_a_prune_reference_stage1:
     threads:
         rule_res("pruning", "threads", 8)
     resources:
-        mem_mb=rule_res("pruning", "mem_mb", 16000),
+        mem_mb=rule_res("pruning", "mem_mb", 24000),
         runtime_min=rule_res("pruning", "runtime_min", 120)
     conda:
         workflow_file("envs/annotcleaner.yaml")

@@ -80,6 +80,7 @@ jobs:
             workflow/annotcleaner/jcc_surgery.py \
             workflow/annotcleaner/structural_qc.py \
             workflow/annotcleaner/reporting.py \
+            workflow/annotcleaner/pacbio_prep.py \
             workflow/annotcleaner/cli.py
 
       - name: Configuration helper and chr21 dry-run checks
@@ -87,6 +88,7 @@ jobs:
           python config/bin/cleanflow.py list routes
           python config/bin/cleanflow.py list recipes --route prune_reference
           python config/bin/cleanflow.py list recipes --route augment_reference
+          python config/bin/cleanflow.py list recipes --route prune_then_augment
           python config/bin/cleanflow.py explain --configfile .test/configs/chr21_prune.yaml
           python config/bin/cleanflow.py validate --configfile .test/configs/chr21_prune.yaml
           python config/bin/cleanflow.py explain --configfile .test/configs/chr21_augment_3p.yaml
@@ -101,7 +103,10 @@ jobs:
             "prune_reference:comprehensive_with_ends:s2" \
             "augment_reference:clean_sr:s3" \
             "augment_reference:clean_lr_or_mix:s4" \
-            "augment_reference:clean_multimodal:s5"; do
+            "augment_reference:clean_multimodal:s5" \
+            "prune_then_augment:prune_augment_sr:s6" \
+            "prune_then_augment:prune_augment_lr_or_mix:s7" \
+            "prune_then_augment:prune_augment_multimodal:s8"; do
             IFS=":" read -r route recipe rname <<< "$pair"
             python config/bin/cleanflow.py init-run \
               --route "$route" \
@@ -111,7 +116,9 @@ jobs:
             python config/bin/cleanflow.py add-tool sra_tools --skip-existing
             python config/bin/cleanflow.py explain
             python config/bin/cleanflow.py explain trimming
+            python config/bin/cleanflow.py explain isoseq_preprocess
             python config/bin/cleanflow.py explain tool sra_tools
+            python config/bin/cleanflow.py explain tool isoseq
           done
 
       - name: Unit and synthetic workflow tests

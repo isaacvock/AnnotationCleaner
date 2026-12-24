@@ -62,7 +62,11 @@ def genome_gtf(config: dict[str, Any]) -> str:
 
 def catalog_gtf_path(config: dict[str, Any]) -> str:
     p = resolve_ref_path(config, (config.get("reference") or {}).get("catalog_gtf"))
-    return p.as_posix() if p is not None else ""
+    if p is not None:
+        return p.as_posix()
+    if str(config.get("route") or "").strip() == "prune_then_augment":
+        return primary_gtf_path(config)
+    return ""
 
 
 def configured_index(config: dict[str, Any], aligner: str) -> str:

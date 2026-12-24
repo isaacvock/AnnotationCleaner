@@ -131,6 +131,9 @@ modules:
 
 resources:
   sra_tools: {threads: 8, mem_mb: 8000, runtime_min: 240}
+  pacbio_sra_bam: {threads: 4, mem_mb: 8000, runtime_min: 240}
+  pbccs: {threads: 12, mem_mb: 16000, runtime_min: 240}
+  isoseq_refine: {threads: 8, mem_mb: 16000, runtime_min: 120}
   orfanage: {threads: 8, mem_mb: 12000, runtime_min: 60}
   td2: {threads: 8, mem_mb: 16000, runtime_min: 120}
   fastp: {threads: 8, mem_mb: 8000, runtime_min: 120}
@@ -143,8 +146,8 @@ resources:
   samtools_collate: {threads: 8, mem_mb: 16000, runtime_min: 180}
   bam_digest: {threads: 8, mem_mb: 16000, runtime_min: 180}
   end_calling: {threads: 4, mem_mb: 12000, runtime_min: 120}
-  pruning: {threads: 8, mem_mb: 16000, runtime_min: 120}
+  pruning: {threads: 8, mem_mb: 24000, runtime_min: 120}
   salmon: {threads: 8, mem_mb: 16000, runtime_min: 180}
   kallisto: {threads: 8, mem_mb: 16000, runtime_min: 180}
   fastjcc: {threads: 8, mem_mb: 16000, runtime_min: 120}
-  posthoc_surgery: {threads: 8, mem_mb: 16000, runtime_min: 120}
+  posthoc_surgery: {threads: 8, mem_mb: 24000, runtime_min: 120}

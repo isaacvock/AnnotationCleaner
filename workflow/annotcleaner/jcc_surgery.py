@@ -21,7 +21,7 @@ from fastjcc.predict import (
 )
 from fastjcc.stats import _solve_interval_jcc_1d
 
-from .bam_digest import SampleBamDigest
+from .bam_digest import DigestInput, LazyBamDigest, SampleBamDigest, open_digest
 from .end_caller import CANONICAL_CPA_MOTIFS, EndPeakCatalog
 from .gtf_graph import GeneLocus, TranscriptModel, TranscriptomeGTF
 from .intronic_eb import _disjoin_gene_exons
@@ -451,7 +451,7 @@ def evaluate_local_locus_jcc(
         for j_i in range(ann.n_junc):
             js1 = int(ann.junc_starts[j_i])
             je1 = int(ann.junc_ends[j_i])
-            u_c, m_c = dig.sj_table.get((gene.chrom, js1, je1, gene.strand), (0.0, 0.0))
+            u_c, m_c = dig.get_sj(gene.chrom, js1, je1, gene.strand)
             R[j_i] = u_c
             M[j_i] = m_c
 
@@ -460,10 +460,11 @@ def evaluate_local_locus_jcc(
             continue
 
         novel_u = 0.0
-        for (c, js1, je1, st), (u_c, _) in dig.sj_table.items():
-            if c == gene.chrom and st == gene.strand and g_start <= js1 and je1 <= g_end:
-                if (js1, je1) not in annot_jset and (js1 in annot_sites or je1 in annot_sites):
-                    novel_u += u_c
+        for js1, je1, u_c, _ in dig.iter_sjs_in_region(
+            gene.chrom, gene.strand, g_start, g_end
+        ):
+            if (js1, je1) not in annot_jset and (js1 in annot_sites or je1 in annot_sites):
+                novel_u += u_c
 
         tx_probs = predict_junction_probabilities(
             ann, bmod, min_overhang=min_overhang, block_size=block_size, threads=1
@@ -489,7 +490,7 @@ def evaluate_local_locus_jcc(
 def run_jcc_guided_posthoc_surgery(
     gtf: TranscriptomeGTF,
     fasta_path: str | Path,
-    digests: Sequence[SampleBamDigest],
+    digests: Sequence[DigestInput],
     bias_models: Dict[str, FragmentBiasModel],
     stage1_cohort_gene_df: pd.DataFrame,
     stage1_sample_junc_dfs: Dict[str, pd.DataFrame],
@@ -542,353 +543,370 @@ def run_jcc_guided_posthoc_surgery(
 
     try:
         coh_by_gene = stage1_cohort_gene_df.set_index("gene_id")
+        has_lazy = any(isinstance(d, LazyBamDigest) for d in digests)
+        gids_by_chrom: Dict[str, List[str]] = collections.defaultdict(list)
+        for gid in gtf.genes:
+            if gid in coh_by_gene.index:
+                gids_by_chrom[gtf.genes[gid].chrom].append(gid)
 
-        for gid in list(gtf.genes.keys()):
-            gloc = gtf.genes[gid]
-            if gid not in coh_by_gene.index:
-                continue
-            grow = coh_by_gene.loc[gid]
-            sys_jcc = float(grow.get("systematic_jcc", np.nan))
-            if math.isnan(sys_jcc):
-                sys_jcc = float(grow.get("weighted_jcc_locus", np.nan))
-            med_opt = float(
-                grow.get("weighted_jcc_opt", grow.get("median_jcc_opt", np.nan))
-            )
-            raw_nov = grow.get(
-                "weighted_novel_sj_frac", grow.get("median_novel_sj_frac", 0.0)
-            )
-            nov_frac = 0.0 if pd.isna(raw_nov) else float(raw_nov)
-            coh_status = str(grow.get("cohort_status", "PASS"))
-            is_cond_spec = coh_status == "CONDITION_SPECIFIC_FLAG"
-
-            has_novel_tx = any(
-                "novel" in str(t.extra_attrs.get("cleaner_origin", ""))
-                for t in gloc.transcripts
-            )
-            has_readthrough = any("readthrough_transcript" in t.tags for t in gloc.transcripts)
-
-            needs_attention = (
-                (not math.isnan(sys_jcc) and sys_jcc >= jcc_trigger_threshold)
-                or (nov_frac >= novel_sj_rescue_frac)
-                or coh_status in ("CONSTITUTIVE_FAIL", "CONSTITUTIVE_WARN")
-                or (defuse_readthrough and has_readthrough)
-                or has_novel_tx
-            )
-            if not needs_attention:
-                continue
-
-            base_jcc, base_nov = evaluate_local_locus_jcc(
-                gloc, fa, digests, bias_models
-            )
-            working_txs = list(gloc.transcripts)
-            applied_ops: List[str] = []
-
-            # --- Operator A: Readthrough Chimera De-Fusion ---
-            if defuse_readthrough and len(working_txs) > 1:
-                non_rt = [
-                    t for t in working_txs if "readthrough_transcript" not in t.tags
+        for chrom_cur, chrom_gids in gids_by_chrom.items():
+            active_digests: List[SampleBamDigest] = (
+                [
+                    open_digest(
+                        d,
+                        load_rle=True,
+                        load_sjs=True,
+                        load_ends=False,
+                        chrom_filter=chrom_cur,
+                    )
+                    for d in digests
                 ]
-                if 0 < len(non_rt) < len(working_txs):
-                    working_txs = non_rt
-                    applied_ops.append("defuse_readthrough")
-
-            # --- Operator B (Step 1): PELT Changepoint + PAS-Snapped Terminal Exon Trimming ---
-            # Run BEFORE sibling harmonization & ghost pruning so overextended siblings are first
-            # trimmed to their true cleavage cliff, allowing truncated active siblings to inherit
-            # the verified 3'-UTR boundary before any ghost sibling is removed!
-            cpas_anchors = (
-                [p.anchor_pos for p in peak_catalog.cpas_by_gene.get(gid, [])]
-                if peak_catalog is not None
-                else []
-            )
-            tss_anchors = (
-                [p.anchor_pos for p in peak_catalog.tss_by_gene.get(gid, [])]
-                if peak_catalog is not None
-                else []
+                if has_lazy
+                else [d for d in digests if isinstance(d, SampleBamDigest)]
             )
 
-            g_span_s = min(t.start for t in working_txs)
-            g_span_e = max(t.end for t in working_txs)
-            sum_cov = np.zeros(g_span_e - g_span_s + 1, dtype=np.float64)
-            for dig in digests:
-                sum_cov += dig.dense_coverage_1b(gloc.chrom, gloc.strand, g_span_s, g_span_e)
-
-            trimmed_list: List[TranscriptModel] = []
-            did_pelt_trim = False
-            for tx in working_txs:
-                ex3 = tx.exons[-1] if tx.strand == "+" else tx.exons[0]
-                sub3 = sum_cov[ex3[0] - g_span_s : ex3[1] - g_span_s + 1]
-                new_3p = find_terminal_changepoint_1b(
-                    sub3,
-                    ex3[0],
-                    ex3[1],
-                    tx.strand,
-                    end_kind="3p",
-                    fasta=fa,
-                    chrom=tx.chrom,
-                    called_peaks=cpas_anchors,
-                    min_tail_trim_bp=min_tail_trim_bp,
-                    min_step_drop_ratio=min_step_drop_ratio,
-                    pelt_penalty=pelt_penalty,
+            for gid in chrom_gids:
+                gloc = gtf.genes[gid]
+                grow = coh_by_gene.loc[gid]
+                sys_jcc = float(grow.get("systematic_jcc", np.nan))
+                if math.isnan(sys_jcc):
+                    sys_jcc = float(grow.get("weighted_jcc_locus", np.nan))
+                med_opt = float(
+                    grow.get("weighted_jcc_opt", grow.get("median_jcc_opt", np.nan))
                 )
-                if new_3p is not None and tx.cds_genomic_range is not None:
-                    if tx.strand == "+" and new_3p < tx.cds_genomic_range[1]:
-                        new_3p = None
-                    elif tx.strand == "-" and new_3p > tx.cds_genomic_range[0]:
-                        new_3p = None
+                raw_nov = grow.get(
+                    "weighted_novel_sj_frac", grow.get("median_novel_sj_frac", 0.0)
+                )
+                nov_frac = 0.0 if pd.isna(raw_nov) else float(raw_nov)
+                coh_status = str(grow.get("cohort_status", "PASS"))
+                is_cond_spec = coh_status == "CONDITION_SPECIFIC_FLAG"
 
-                new_5p = None
-                if "MANE_Select" not in tx.tags:
-                    ex5 = tx.exons[0] if tx.strand == "+" else tx.exons[-1]
-                    sub5 = sum_cov[ex5[0] - g_span_s : ex5[1] - g_span_s + 1]
-                    new_5p = find_terminal_changepoint_1b(
-                        sub5,
-                        ex5[0],
-                        ex5[1],
+                has_novel_tx = any(
+                    "novel" in str(t.extra_attrs.get("cleaner_origin", ""))
+                    for t in gloc.transcripts
+                )
+                has_readthrough = any("readthrough_transcript" in t.tags for t in gloc.transcripts)
+
+                needs_attention = (
+                    (not math.isnan(sys_jcc) and sys_jcc >= jcc_trigger_threshold)
+                    or (nov_frac >= novel_sj_rescue_frac)
+                    or coh_status in ("CONSTITUTIVE_FAIL", "CONSTITUTIVE_WARN")
+                    or (defuse_readthrough and has_readthrough)
+                    or has_novel_tx
+                )
+                if not needs_attention:
+                    continue
+
+                base_jcc, base_nov = evaluate_local_locus_jcc(
+                    gloc, fa, active_digests, bias_models
+                )
+                working_txs = list(gloc.transcripts)
+                applied_ops: List[str] = []
+
+                # --- Operator A: Readthrough Chimera De-Fusion ---
+                if defuse_readthrough and len(working_txs) > 1:
+                    non_rt = [
+                        t for t in working_txs if "readthrough_transcript" not in t.tags
+                    ]
+                    if 0 < len(non_rt) < len(working_txs):
+                        working_txs = non_rt
+                        applied_ops.append("defuse_readthrough")
+
+                # --- Operator B (Step 1): PELT Changepoint + PAS-Snapped Terminal Exon Trimming ---
+                # Run BEFORE sibling harmonization & ghost pruning so overextended siblings are first
+                # trimmed to their true cleavage cliff, allowing truncated active siblings to inherit
+                # the verified 3'-UTR boundary before any ghost sibling is removed!
+                cpas_anchors = (
+                    [p.anchor_pos for p in peak_catalog.cpas_by_gene.get(gid, [])]
+                    if peak_catalog is not None
+                    else []
+                )
+                tss_anchors = (
+                    [p.anchor_pos for p in peak_catalog.tss_by_gene.get(gid, [])]
+                    if peak_catalog is not None
+                    else []
+                )
+
+                g_span_s = min(t.start for t in working_txs)
+                g_span_e = max(t.end for t in working_txs)
+                sum_cov = np.zeros(g_span_e - g_span_s + 1, dtype=np.float64)
+                for dig in active_digests:
+                    sum_cov += dig.dense_coverage_1b(gloc.chrom, gloc.strand, g_span_s, g_span_e)
+
+                trimmed_list: List[TranscriptModel] = []
+                did_pelt_trim = False
+                for tx in working_txs:
+                    ex3 = tx.exons[-1] if tx.strand == "+" else tx.exons[0]
+                    sub3 = sum_cov[ex3[0] - g_span_s : ex3[1] - g_span_s + 1]
+                    new_3p = find_terminal_changepoint_1b(
+                        sub3,
+                        ex3[0],
+                        ex3[1],
                         tx.strand,
-                        end_kind="5p",
+                        end_kind="3p",
                         fasta=fa,
                         chrom=tx.chrom,
-                        called_peaks=tss_anchors,
+                        called_peaks=cpas_anchors,
                         min_tail_trim_bp=min_tail_trim_bp,
                         min_step_drop_ratio=min_step_drop_ratio,
-                        pelt_penalty=pelt_penalty * 1.25,
+                        pelt_penalty=pelt_penalty,
                     )
-                    if new_5p is not None and tx.cds_genomic_range is not None:
-                        if tx.strand == "+" and new_5p > tx.cds_genomic_range[0]:
-                            new_5p = None
-                        elif tx.strand == "-" and new_5p < tx.cds_genomic_range[1]:
-                            new_5p = None
+                    if new_3p is not None and tx.cds_genomic_range is not None:
+                        if tx.strand == "+" and new_3p < tx.cds_genomic_range[1]:
+                            new_3p = None
+                        elif tx.strand == "-" and new_3p > tx.cds_genomic_range[0]:
+                            new_3p = None
 
-                if new_3p is not None or new_5p is not None:
-                    tx = tx.with_updated_ends(
-                        new_five_prime=new_5p,
-                        new_three_prime=new_3p,
-                        extra_updates={"jcc_pelt_trimmed": "true"},
-                    )
-                    did_pelt_trim = True
-                trimmed_list.append(tx)
-
-            if did_pelt_trim:
-                working_txs = trimmed_list
-                applied_ops.append("pelt_terminal_changepoint_trim")
-
-            # --- Operator C (Step 2): Sibling Terminal-Exon Harmonization ---
-            quant_gap = (
-                (sys_jcc - med_opt)
-                if (not math.isnan(sys_jcc) and not math.isnan(med_opt))
-                else 0.0
-            )
-            if len(working_txs) > 1 and quant_gap >= quant_gap_threshold:
-                by_last_acc: Dict[int, List[int]] = collections.defaultdict(list)
-                for idx_t, tx in enumerate(working_txs):
-                    acc = tx.last_splice_acceptor
-                    if acc is not None:
-                        by_last_acc[acc].append(idx_t)
-
-                did_harmonize = False
-                for acc, idxs in by_last_acc.items():
-                    if len(idxs) < 2:
-                        continue
-                    if gloc.strand == "+":
-                        distal_3p = max(working_txs[i].three_prime_coord for i in idxs)
-                        for i in idxs:
-                            cur_3p = working_txs[i].three_prime_coord
-                            if distal_3p - cur_3p >= 150:
-                                tail_cov = sum_cov[
-                                    max(0, cur_3p - g_span_s) : min(len(sum_cov), distal_3p - g_span_s + 1)
-                                ]
-                                if len(tail_cov) > 0 and float(np.mean(tail_cov)) >= 2.0:
-                                    working_txs[i] = working_txs[i].with_updated_ends(
-                                        new_three_prime=distal_3p,
-                                        extra_updates={"jcc_utr_harmonized": "3p"},
-                                    )
-                                    did_harmonize = True
-                    else:
-                        distal_3p = min(working_txs[i].three_prime_coord for i in idxs)
-                        for i in idxs:
-                            cur_3p = working_txs[i].three_prime_coord
-                            if cur_3p - distal_3p >= 150:
-                                tail_cov = sum_cov[
-                                    max(0, distal_3p - g_span_s) : min(len(sum_cov), cur_3p - g_span_s + 1)
-                                ]
-                                if len(tail_cov) > 0 and float(np.mean(tail_cov)) >= 2.0:
-                                    working_txs[i] = working_txs[i].with_updated_ends(
-                                        new_three_prime=distal_3p,
-                                        extra_updates={"jcc_utr_harmonized": "3p"},
-                                    )
-                                    did_harmonize = True
-                if did_harmonize:
-                    applied_ops.append("harmonize_sibling_3utr")
-
-            # --- Operator D (Step 3): Ghost & Parasitic Novel/RI Isoform Elimination ---
-            if len(working_txs) > 1 and not math.isnan(sys_jcc) and sys_jcc >= jcc_trigger_threshold:
-                ghost_introns: Set[Tuple[int, int]] = set()
-                for intr in {it for t in working_txs for it in t.introns}:
-                    cond_map = junc_cond_z.get((gid, intr[0], intr[1]), {})
-                    if not cond_map:
-                        continue
-                    cond_meds = [float(np.median(zs)) for zs in cond_map.values() if zs]
-                    if cond_meds and max(cond_meds) <= ghost_junc_z_cutoff:
-                        ghost_introns.add(intr)
-
-                if ghost_introns and not is_cond_spec:
-                    filtered_ghost = [
-                        t
-                        for t in working_txs
-                        if (
-                            "MANE_Select" in t.tags
-                            or not any(intr in ghost_introns for intr in t.introns)
+                    new_5p = None
+                    if "MANE_Select" not in tx.tags:
+                        ex5 = tx.exons[0] if tx.strand == "+" else tx.exons[-1]
+                        sub5 = sum_cov[ex5[0] - g_span_s : ex5[1] - g_span_s + 1]
+                        new_5p = find_terminal_changepoint_1b(
+                            sub5,
+                            ex5[0],
+                            ex5[1],
+                            tx.strand,
+                            end_kind="5p",
+                            fasta=fa,
+                            chrom=tx.chrom,
+                            called_peaks=tss_anchors,
+                            min_tail_trim_bp=min_tail_trim_bp,
+                            min_step_drop_ratio=min_step_drop_ratio,
+                            pelt_penalty=pelt_penalty * 1.25,
                         )
-                    ]
-                    if 0 < len(filtered_ghost) < len(working_txs):
-                        working_txs = filtered_ghost
-                        applied_ops.append("prune_ghost_junction_isoform")
+                        if new_5p is not None and tx.cds_genomic_range is not None:
+                            if tx.strand == "+" and new_5p > tx.cds_genomic_range[0]:
+                                new_5p = None
+                            elif tx.strand == "-" and new_5p < tx.cds_genomic_range[1]:
+                                new_5p = None
 
-                if len(working_txs) > 1:
-                    spliced_sibs = [t for t in working_txs if t.is_multi_exon]
-                    if spliced_sibs:
-                        no_parasitic_set = [
+                    if new_3p is not None or new_5p is not None:
+                        tx = tx.with_updated_ends(
+                            new_five_prime=new_5p,
+                            new_three_prime=new_3p,
+                            extra_updates={"jcc_pelt_trimmed": "true"},
+                        )
+                        did_pelt_trim = True
+                    trimmed_list.append(tx)
+
+                if did_pelt_trim:
+                    working_txs = trimmed_list
+                    applied_ops.append("pelt_terminal_changepoint_trim")
+
+                # --- Operator C (Step 2): Sibling Terminal-Exon Harmonization ---
+                quant_gap = (
+                    (sys_jcc - med_opt)
+                    if (not math.isnan(sys_jcc) and not math.isnan(med_opt))
+                    else 0.0
+                )
+                if len(working_txs) > 1 and quant_gap >= quant_gap_threshold:
+                    by_last_acc: Dict[int, List[int]] = collections.defaultdict(list)
+                    for idx_t, tx in enumerate(working_txs):
+                        acc = tx.last_splice_acceptor
+                        if acc is not None:
+                            by_last_acc[acc].append(idx_t)
+
+                    did_harmonize = False
+                    for acc, idxs in by_last_acc.items():
+                        if len(idxs) < 2:
+                            continue
+                        if gloc.strand == "+":
+                            distal_3p = max(working_txs[i].three_prime_coord for i in idxs)
+                            for i in idxs:
+                                cur_3p = working_txs[i].three_prime_coord
+                                if distal_3p - cur_3p >= 150:
+                                    tail_cov = sum_cov[
+                                        max(0, cur_3p - g_span_s) : min(len(sum_cov), distal_3p - g_span_s + 1)
+                                    ]
+                                    if len(tail_cov) > 0 and float(np.mean(tail_cov)) >= 2.0:
+                                        working_txs[i] = working_txs[i].with_updated_ends(
+                                            new_three_prime=distal_3p,
+                                            extra_updates={"jcc_utr_harmonized": "3p"},
+                                        )
+                                        did_harmonize = True
+                        else:
+                            distal_3p = min(working_txs[i].three_prime_coord for i in idxs)
+                            for i in idxs:
+                                cur_3p = working_txs[i].three_prime_coord
+                                if cur_3p - distal_3p >= 150:
+                                    tail_cov = sum_cov[
+                                        max(0, distal_3p - g_span_s) : min(len(sum_cov), cur_3p - g_span_s + 1)
+                                    ]
+                                    if len(tail_cov) > 0 and float(np.mean(tail_cov)) >= 2.0:
+                                        working_txs[i] = working_txs[i].with_updated_ends(
+                                            new_three_prime=distal_3p,
+                                            extra_updates={"jcc_utr_harmonized": "3p"},
+                                        )
+                                        did_harmonize = True
+                    if did_harmonize:
+                        applied_ops.append("harmonize_sibling_3utr")
+
+                # --- Operator D (Step 3): Ghost & Parasitic Novel/RI Isoform Elimination ---
+                if len(working_txs) > 1 and not math.isnan(sys_jcc) and sys_jcc >= jcc_trigger_threshold:
+                    ghost_introns: Set[Tuple[int, int]] = set()
+                    for intr in {it for t in working_txs for it in t.introns}:
+                        cond_map = junc_cond_z.get((gid, intr[0], intr[1]), {})
+                        if not cond_map:
+                            continue
+                        cond_meds = [float(np.median(zs)) for zs in cond_map.values() if zs]
+                        if cond_meds and max(cond_meds) <= ghost_junc_z_cutoff:
+                            ghost_introns.add(intr)
+
+                    if ghost_introns and not is_cond_spec:
+                        filtered_ghost = [
                             t
                             for t in working_txs
-                            if t.is_multi_exon or ("MANE_Select" in t.tags) or (t.cds_length > 0)
+                            if (
+                                "MANE_Select" in t.tags
+                                or not any(intr in ghost_introns for intr in t.introns)
+                            )
                         ]
-                        if 0 < len(no_parasitic_set) < len(working_txs):
-                            cand_g = GeneLocus(
-                                gene_id=gid,
-                                chrom=gloc.chrom,
-                                strand=gloc.strand,
-                                transcripts=no_parasitic_set,
-                                gene_name=gloc.gene_name,
-                                gene_biotype=gloc.gene_biotype,
-                            )
-                            c_jcc, _ = evaluate_local_locus_jcc(cand_g, fa, digests, bias_models)
-                            if c_jcc + 0.03 < base_jcc:
-                                working_txs = no_parasitic_set
-                                applied_ops.append("prune_parasitic_unspliced_isoform")
+                        if 0 < len(filtered_ghost) < len(working_txs):
+                            working_txs = filtered_ghost
+                            applied_ops.append("prune_ghost_junction_isoform")
 
-            # --- Operator E: Targeted Missing-Junction Rescue from catalog_gtf ---
-            if (
-                rescue_missing_catalog_sjs
-                and catalog_gtf is not None
-                and (nov_frac >= novel_sj_rescue_frac or (not math.isnan(med_opt) and med_opt >= 0.35))
-            ):
-                existing_introns = {intr for t in working_txs for intr in t.introns}
-                obs_novel_introns: List[Tuple[int, int, float]] = []
-                agg_novel: Dict[Tuple[int, int], float] = collections.defaultdict(float)
-                for dig in digests:
-                    for (c, js1, je1, st), (u_c, _) in dig.sj_table.items():
-                        if (
-                            c == gloc.chrom
-                            and st == gloc.strand
-                            and gloc.start - 5000 <= js1
-                            and je1 <= gloc.end + 5000
-                            and (js1, je1) not in existing_introns
-                            and u_c >= 3.0
+                    if len(working_txs) > 1:
+                        spliced_sibs = [t for t in working_txs if t.is_multi_exon]
+                        if spliced_sibs:
+                            no_parasitic_set = [
+                                t
+                                for t in working_txs
+                                if t.is_multi_exon or ("MANE_Select" in t.tags) or (t.cds_length > 0)
+                            ]
+                            if 0 < len(no_parasitic_set) < len(working_txs):
+                                cand_g = GeneLocus(
+                                    gene_id=gid,
+                                    chrom=gloc.chrom,
+                                    strand=gloc.strand,
+                                    transcripts=no_parasitic_set,
+                                    gene_name=gloc.gene_name,
+                                    gene_biotype=gloc.gene_biotype,
+                                )
+                                c_jcc, _ = evaluate_local_locus_jcc(cand_g, fa, active_digests, bias_models)
+                                if c_jcc + 0.03 < base_jcc:
+                                    working_txs = no_parasitic_set
+                                    applied_ops.append("prune_parasitic_unspliced_isoform")
+
+                # --- Operator E: Targeted Missing-Junction Rescue from catalog_gtf ---
+                if (
+                    rescue_missing_catalog_sjs
+                    and catalog_gtf is not None
+                    and (nov_frac >= novel_sj_rescue_frac or (not math.isnan(med_opt) and med_opt >= 0.35))
+                ):
+                    existing_introns = {intr for t in working_txs for intr in t.introns}
+                    obs_novel_introns: List[Tuple[int, int, float]] = []
+                    agg_novel: Dict[Tuple[int, int], float] = collections.defaultdict(float)
+                    reg_s = max(1, gloc.start - 5000)
+                    reg_e = gloc.end + 5000
+                    for dig in active_digests:
+                        for js1, je1, u_c, _ in dig.iter_sjs_in_region(
+                            gloc.chrom, gloc.strand, reg_s, reg_e
                         ):
-                            agg_novel[(js1, je1)] += u_c
-                obs_novel_introns = [
-                    (js1, je1, cnt)
-                    for (js1, je1), cnt in sorted(
-                        agg_novel.items(), key=lambda kv: kv[1], reverse=True
+                            if (js1, je1) not in existing_introns and u_c >= 3.0:
+                                agg_novel[(js1, je1)] += u_c
+                    obs_novel_introns = [
+                        (js1, je1, cnt)
+                        for (js1, je1), cnt in sorted(
+                            agg_novel.items(), key=lambda kv: kv[1], reverse=True
+                        )
+                        if cnt >= 5.0
+                    ]
+
+                    rescued_any = False
+                    for js1, je1, _ in obs_novel_introns[:3]:
+                        cands_cat = cat_txs_by_intron.get((gloc.chrom, gloc.strand, js1, je1), [])
+                        # Require every intron of the catalog candidate to have observed spliced reads!
+                        valid_cat = []
+                        for ct in cands_cat:
+                            if all(
+                                any(
+                                    d.get_sj(ct.chrom, i_s, i_e, ct.strand)[0] >= 2.0
+                                    for d in active_digests
+                                )
+                                for i_s, i_e in ct.introns
+                            ):
+                                valid_cat.append(ct)
+                        if valid_cat:
+                            best_ct = max(valid_cat, key=lambda t: t.canonical_priority_key())
+                            if best_ct.struct_hash not in {t.struct_hash for t in working_txs}:
+                                rtid = best_ct.transcript_id
+                                if rtid in used_tx_ids:
+                                    k_i = 2
+                                    while f"{rtid}_resc{k_i}" in used_tx_ids:
+                                        k_i += 1
+                                    rtid = f"{rtid}_resc{k_i}"
+                                used_tx_ids.add(rtid)
+                                resc_tx = best_ct.with_updated_ends(
+                                    new_id=rtid,
+                                    extra_updates={"cleaner_origin": "jcc_catalog_rescued"},
+                                )
+                                resc_tx.gene_id = gid
+                                working_txs.append(resc_tx)
+                                existing_introns.update(resc_tx.introns)
+                                rescued_any = True
+                    if rescued_any:
+                        applied_ops.append("rescue_missing_catalog_isoform")
+
+                if not applied_ops:
+                    continue
+
+                # Deduplicate structures after edits
+                seen_h: Set[int] = set()
+                dedup_txs: List[TranscriptModel] = []
+                for t in working_txs:
+                    h = t.struct_hash
+                    if h not in seen_h:
+                        seen_h.add(h)
+                        dedup_txs.append(t)
+
+                cand_locus = GeneLocus(
+                    gene_id=gid,
+                    chrom=gloc.chrom,
+                    strand=gloc.strand,
+                    transcripts=dedup_txs,
+                    gene_name=gloc.gene_name,
+                    gene_biotype=gloc.gene_biotype,
+                )
+                after_jcc, after_nov = evaluate_local_locus_jcc(
+                    cand_locus, fa, active_digests, bias_models
+                )
+
+                # Monotonic "Do-No-Harm" JCC checkpoint
+                improved = (
+                    (after_jcc <= base_jcc + 0.005)
+                    and (after_nov <= base_nov + 0.01)
+                    and ((after_jcc < base_jcc - 0.005) or (after_nov < base_nov - 0.01) or ("defuse_readthrough" in applied_ops))
+                )
+                if not require_monotonic_jcc or improved or base_jcc == 0.0:
+                    gtf.genes[gid] = cand_locus
+                    audit_rows.append(
+                        {
+                            "gene_id": gid,
+                            "operators": ",".join(applied_ops),
+                            "decision": "accepted",
+                            "local_jcc_before": base_jcc,
+                            "local_jcc_after": after_jcc,
+                            "local_novel_sj_before": base_nov,
+                            "local_novel_sj_after": after_nov,
+                            "n_tx_before": len(gloc.transcripts),
+                            "n_tx_after": len(dedup_txs),
+                        }
                     )
-                    if cnt >= 5.0
-                ]
-
-                rescued_any = False
-                for js1, je1, _ in obs_novel_introns[:3]:
-                    cands_cat = cat_txs_by_intron.get((gloc.chrom, gloc.strand, js1, je1), [])
-                    # Require every intron of the catalog candidate to have observed spliced reads!
-                    valid_cat = []
-                    for ct in cands_cat:
-                        if all(
-                            any(
-                                d.sj_table.get((ct.chrom, i_s, i_e, ct.strand), (0.0, 0.0))[0] >= 2.0
-                                for d in digests
-                            )
-                            for i_s, i_e in ct.introns
-                        ):
-                            valid_cat.append(ct)
-                    if valid_cat:
-                        best_ct = max(valid_cat, key=lambda t: t.canonical_priority_key())
-                        if best_ct.struct_hash not in {t.struct_hash for t in working_txs}:
-                            rtid = best_ct.transcript_id
-                            if rtid in used_tx_ids:
-                                k_i = 2
-                                while f"{rtid}_resc{k_i}" in used_tx_ids:
-                                    k_i += 1
-                                rtid = f"{rtid}_resc{k_i}"
-                            used_tx_ids.add(rtid)
-                            resc_tx = best_ct.with_updated_ends(
-                                new_id=rtid,
-                                extra_updates={"cleaner_origin": "jcc_catalog_rescued"},
-                            )
-                            resc_tx.gene_id = gid
-                            working_txs.append(resc_tx)
-                            existing_introns.update(resc_tx.introns)
-                            rescued_any = True
-                if rescued_any:
-                    applied_ops.append("rescue_missing_catalog_isoform")
-
-            if not applied_ops:
-                continue
-
-            # Deduplicate structures after edits
-            seen_h: Set[int] = set()
-            dedup_txs: List[TranscriptModel] = []
-            for t in working_txs:
-                h = t.struct_hash
-                if h not in seen_h:
-                    seen_h.add(h)
-                    dedup_txs.append(t)
-
-            cand_locus = GeneLocus(
-                gene_id=gid,
-                chrom=gloc.chrom,
-                strand=gloc.strand,
-                transcripts=dedup_txs,
-                gene_name=gloc.gene_name,
-                gene_biotype=gloc.gene_biotype,
-            )
-            after_jcc, after_nov = evaluate_local_locus_jcc(
-                cand_locus, fa, digests, bias_models
-            )
-
-            # Monotonic "Do-No-Harm" JCC checkpoint
-            improved = (
-                (after_jcc <= base_jcc + 0.005)
-                and (after_nov <= base_nov + 0.01)
-                and ((after_jcc < base_jcc - 0.005) or (after_nov < base_nov - 0.01) or ("defuse_readthrough" in applied_ops))
-            )
-            if not require_monotonic_jcc or improved or base_jcc == 0.0:
-                gtf.genes[gid] = cand_locus
-                audit_rows.append(
-                    {
-                        "gene_id": gid,
-                        "operators": ",".join(applied_ops),
-                        "decision": "accepted",
-                        "local_jcc_before": base_jcc,
-                        "local_jcc_after": after_jcc,
-                        "local_novel_sj_before": base_nov,
-                        "local_novel_sj_after": after_nov,
-                        "n_tx_before": len(gloc.transcripts),
-                        "n_tx_after": len(dedup_txs),
-                    }
-                )
-            else:
-                audit_rows.append(
-                    {
-                        "gene_id": gid,
-                        "operators": ",".join(applied_ops),
-                        "decision": "reverted_no_jcc_gain",
-                        "local_jcc_before": base_jcc,
-                        "local_jcc_after": after_jcc,
-                        "local_novel_sj_before": base_nov,
-                        "local_novel_sj_after": after_nov,
-                        "n_tx_before": len(gloc.transcripts),
-                        "n_tx_after": len(gloc.transcripts),
-                    }
-                )
+                else:
+                    audit_rows.append(
+                        {
+                            "gene_id": gid,
+                            "operators": ",".join(applied_ops),
+                            "decision": "reverted_no_jcc_gain",
+                            "local_jcc_before": base_jcc,
+                            "local_jcc_after": after_jcc,
+                            "local_novel_sj_before": base_nov,
+                            "local_novel_sj_after": after_nov,
+                            "n_tx_before": len(gloc.transcripts),
+                            "n_tx_after": len(gloc.transcripts),
+                        }
+                    )
+            del active_digests
     finally:
         fa.close()
 

@@ -1,0 +1,21 @@
+# PacBio Iso-Seq & Kinnex preprocessing profile ([ccs --chunk] -> [skera] -> lima -> isoseq refine).
+# Active only when `long_rna` rows supply `pacbio_bam` or (`sra_id` + `pacbio_stage`).
+# Docs: https://isoseq.how
+tool: isoseq
+version: "4"
+
+params:
+  ccs:
+    min_rq: 0.99
+    min_passes: 3
+  lima:
+    peek_guess: true
+  refine:
+    require_polya: true
+    min_polya_length: 20
+
+extra:
+  ccs: ""
+  skera: ""
+  lima: ""
+  refine: ""

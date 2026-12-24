@@ -26,6 +26,7 @@ WORKFLOW_LIB_MODULES = [
 WORKFLOW_ASSETS = [
     "envs/annotcleaner.yaml",
     "envs/sra_tools.yaml",
+    "envs/isoseq.yaml",
     "envs/fastp.yaml",
     "envs/cutadapt.yaml",
     "envs/star.yaml",
@@ -36,7 +37,12 @@ WORKFLOW_ASSETS = [
     "envs/samtools.yaml",
     "envs/orfanage.yaml",
     "envs/td2.yaml",
+    "resources/primers/isoseq_standard.fasta",
+    "resources/primers/isoseq_v2_primers_12.fasta",
+    "resources/primers/mas8_primers.fasta",
+    "resources/primers/mas16_primers.fasta",
     "rules/common/sra_download.smk",
+    "rules/common/isoseq_preprocess.smk",
     "rules/common/trimming.smk",
     "rules/common/align_fastq.smk",
     "rules/common/bam_prep.smk",
@@ -45,6 +51,8 @@ WORKFLOW_ASSETS = [
     "rules/common/jcc_eval.smk",
     "rules/routes/prune_reference.smk",
     "rules/routes/augment_reference.smk",
+    "rules/routes/prune_then_augment.smk",
+    "rules/routes/trim_reference.smk",
     "lib/__init__.py",
     "lib/config.py",
     "lib/samples.py",
@@ -60,9 +68,11 @@ WORKFLOW_ASSETS = [
     "annotcleaner/end_caller.py",
     "annotcleaner/end_attribution.py",
     "annotcleaner/prune_engine.py",
+    "annotcleaner/trim_engine.py",
     "annotcleaner/jcc_surgery.py",
     "annotcleaner/structural_qc.py",
     "annotcleaner/reporting.py",
+    "annotcleaner/pacbio_prep.py",
     "annotcleaner/cli.py",
 ]
 
@@ -107,8 +117,10 @@ from params import (
     cds_calling_engine,
     configured_star_sa_nbases,
     effective_minimap2_preset,
+    jcc_evaluation_active,
     minimap2_preset_slug,
     orfanage_binary,
+    quantification_active,
     render_fastp_args,
     render_minimap2_align_args,
     render_minimap2_index_args,
@@ -142,7 +154,9 @@ from samples import (
     alignment_fastq_2,
     end_3p_samples,
     end_5p_samples,
+    has_isoseq_preprocess_samples,
     has_sra_samples,
+    isoseq_preprocess_units,
     load_samples,
     long_align_samples,
     long_rna_samples,
@@ -220,20 +234,37 @@ ALIGN_USE_SPLICE_GUIDE = alignment_splice_guide_enabled(config)
 ALIGN_SPLICE_GUIDE_SOURCE = alignment_splice_guide_source(config)
 
 STAGE0_GTF = f"{RESULTS_DIR}/annotations/stage0_reference.gtf"
+STAGE1A_PRUNED_GTF = f"{RESULTS_DIR}/annotations/stage1a_pruned.gtf"
+STAGE1A_ACTIVE_GUIDE_GTF = f"{RESULTS_DIR}/annotations/stage1a_active_guide.gtf"
 STAGE1_GTF = f"{RESULTS_DIR}/annotations/stage1_candidate.gtf"
 STAGE2_GTF = f"{RESULTS_DIR}/annotations/final_cleaned.gtf"
 
+STRINGTIE_GUIDE_GTF = (
+    STAGE1A_ACTIVE_GUIDE_GTF if ROUTE == "prune_then_augment" else STAGE0_GTF
+)
+MERGE_BACKBONE_GTF = (
+    STAGE1A_PRUNED_GTF if ROUTE == "prune_then_augment" else STAGE0_GTF
+)
+SCORE_PRUNED_STAGE_JCC = (
+    ROUTE == "prune_then_augment"
+    and bool(module_config(config, "jcc_evaluation").get("score_pruned_stage", False))
+)
+
+EXPLICIT_CATALOG_GTF = bool(
+    ((config.get("reference") or {}).get("catalog_gtf") or "").strip()
+)
 if not ALIGN_USE_SPLICE_GUIDE:
     ALIGN_SPLICE_GUIDE_GTF = ""
 elif ALIGN_SPLICE_GUIDE_SOURCE == "reference_gtf":
     ALIGN_SPLICE_GUIDE_GTF = STAGE0_GTF
-elif CATALOG_GTF:
+elif EXPLICIT_CATALOG_GTF and CATALOG_GTF:
     ALIGN_SPLICE_GUIDE_GTF = CATALOG_GTF
 else:
     ALIGN_SPLICE_GUIDE_GTF = STAGE0_GTF
 
 STAGE_GTF_MAP = {
     "stage0": STAGE0_GTF,
+    "stage1a": STAGE1A_PRUNED_GTF,
     "stage1": STAGE1_GTF,
     "stage2": STAGE2_GTF,
 }
@@ -241,7 +272,10 @@ STAGE_GTF_MAP = {
 QUANT_ENGINE = str(
     module_config(config, "quantification").get("engine", "salmon_bam")
 ).lower()
-CDS_ENGINE = cds_calling_engine(config)
+HAS_SHORT_RNA = len(SHORT_RNA_IDS) > 0
+QUANT_ACTIVE = quantification_active(config, HAS_SHORT_RNA)
+JCC_EVAL_ACTIVE = jcc_evaluation_active(config, HAS_SHORT_RNA)
+CDS_ENGINE = "native" if ROUTE == "trim_reference" else cds_calling_engine(config)
 
 END_USE_LR = bool(module_config(config, "end_calling").get("use_long_read_ends", True))
 END_DIGEST_SAMPLE_IDS = sorted(
@@ -312,22 +346,59 @@ def sample_sj_path(sample_id: str) -> str:
     return f"{RESULTS_DIR}/cache/bam_digest/{sample_id}.sj.tsv"
 
 
-PIPELINE_TARGETS = [
-    STAGE0_GTF,
-    STAGE1_GTF,
-    STAGE2_GTF,
-    f"{RESULTS_DIR}/audit/stage2_surgery_audit.tsv",
-    f"{RESULTS_DIR}/audit/cds_calling_audit.tsv",
-    f"{RESULTS_DIR}/audit/structural_classification.tsv",
-    f"{RESULTS_DIR}/jcc/jcc_trajectory_summary.tsv",
-    f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
-    f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png",
-]
+if ROUTE == "trim_reference":
+    PIPELINE_TARGETS = [
+        STAGE0_GTF,
+        STAGE2_GTF,
+        f"{RESULTS_DIR}/audit/trim_reference_audit.tsv",
+        f"{RESULTS_DIR}/audit/cds_calling_audit.tsv",
+        f"{RESULTS_DIR}/audit/structural_classification.tsv",
+    ]
+    if JCC_EVAL_ACTIVE:
+        PIPELINE_TARGETS.extend(
+            [
+                f"{RESULTS_DIR}/jcc/jcc_trajectory_summary.tsv",
+                f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
+                f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png",
+            ]
+        )
+else:
+    PIPELINE_TARGETS = [
+        STAGE0_GTF,
+        STAGE1_GTF,
+        STAGE2_GTF,
+        f"{RESULTS_DIR}/audit/stage2_surgery_audit.tsv",
+        f"{RESULTS_DIR}/audit/cds_calling_audit.tsv",
+        f"{RESULTS_DIR}/audit/structural_classification.tsv",
+    ]
+    if JCC_EVAL_ACTIVE:
+        PIPELINE_TARGETS.extend(
+            [
+                f"{RESULTS_DIR}/jcc/jcc_trajectory_summary.tsv",
+                f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
+                f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png",
+            ]
+        )
+if ROUTE == "prune_then_augment":
+    PIPELINE_TARGETS.extend(
+        [
+            STAGE1A_PRUNED_GTF,
+            STAGE1A_ACTIVE_GUIDE_GTF,
+            f"{RESULTS_DIR}/audit/stage1a_pruning_audit.tsv",
+        ]
+    )
 if END_CALLING_ACTIVE:
     PIPELINE_TARGETS.extend(
         [
             f"{RESULTS_DIR}/audit/end_peaks_called.tsv",
             f"{RESULTS_DIR}/annotations/end_features.gtf",
+        ]
+    )
+if has_isoseq_preprocess_samples(SAMPLES):
+    PIPELINE_TARGETS.extend(
+        [
+            f"{RESULTS_DIR}/audit/isoseq/{u}.preprocess_summary.json"
+            for u in isoseq_preprocess_units(SAMPLES)
         ]
     )
 
@@ -340,10 +411,14 @@ rule all:
 if has_sra_samples(SAMPLES):
     include: workflow_file("rules/common/sra_download.smk")
 
+if has_isoseq_preprocess_samples(SAMPLES):
+    include: workflow_file("rules/common/isoseq_preprocess.smk")
+
 if ALIGN_TRIM_SHORT and (
     SHORT_ALIGN_IDS
     or (
-        QUANT_ENGINE in {"salmon_fastq", "kallisto"}
+        QUANT_ACTIVE
+        and QUANT_ENGINE in {"salmon_fastq", "kallisto"}
         and any(sample_needs_alignment(r) for r in SHORT_RNA_ROWS)
     )
 ):
@@ -357,8 +432,14 @@ if ROUTE == "prune_reference":
     include: workflow_file("rules/routes/prune_reference.smk")
 elif ROUTE == "augment_reference":
     include: workflow_file("rules/routes/augment_reference.smk")
+elif ROUTE == "prune_then_augment":
+    include: workflow_file("rules/routes/prune_then_augment.smk")
+elif ROUTE == "trim_reference":
+    include: workflow_file("rules/routes/trim_reference.smk")
 else:
     raise ValueError(f"Unsupported route: {ROUTE}")
 
-include: workflow_file("rules/common/quantify.smk")
-include: workflow_file("rules/common/jcc_eval.smk")
+if QUANT_ACTIVE:
+    include: workflow_file("rules/common/quantify.smk")
+if JCC_EVAL_ACTIVE or ROUTE != "trim_reference":
+    include: workflow_file("rules/common/jcc_eval.smk")

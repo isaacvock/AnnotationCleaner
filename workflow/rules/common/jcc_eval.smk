@@ -70,7 +70,7 @@ rule cached_stage_fastjcc_cohort:
         cohort_gene=f"{RESULTS_DIR}/jcc/{{stage}}/cohort.gene_jcc.tsv",
         cohort_qc=f"{RESULTS_DIR}/jcc/{{stage}}/cohort.sample_qc.tsv"
     wildcard_constraints:
-        stage="stage1|stage2"
+        stage="stage1a|stage1|stage2"
     log:
         f"{RESULTS_DIR}/logs/jcc/{{stage}}_fastjcc.log"
     threads:
@@ -116,11 +116,11 @@ rule cached_stage_fastjcc_cohort:
         """
 
 
-if CDS_ENGINE == "native":
+if ROUTE != "trim_reference" and CDS_ENGINE == "native":
     rule stage2_jcc_posthoc_surgery:
         input:
             gtf=STAGE1_GTF,
-            guide=STAGE0_GTF,
+            guide=MERGE_BACKBONE_GTF,
             fasta=FASTA_FILE,
             stage1_jcc=f"{RESULTS_DIR}/jcc/stage1/cohort.gene_jcc.tsv",
             digests=[f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz" for sid in SHORT_RNA_IDS],
@@ -136,7 +136,7 @@ if CDS_ENGINE == "native":
         threads:
             rule_res("posthoc_surgery", "threads", 8)
         resources:
-            mem_mb=rule_res("posthoc_surgery", "mem_mb", 16000),
+            mem_mb=rule_res("posthoc_surgery", "mem_mb", 24000),
             runtime_min=rule_res("posthoc_surgery", "runtime_min", 120)
         conda:
             workflow_file("envs/annotcleaner.yaml")
@@ -164,7 +164,7 @@ if CDS_ENGINE == "native":
                 --out-structural-qc {output.structural_qc:q} \
                 {params.peaks_arg} > {log:q} 2>&1
             """
-else:
+elif ROUTE != "trim_reference":
     _STAGE2_POST_SURGERY_GTF = f"{RESULTS_DIR}/cache/stage2/01_post_surgery.gtf"
     _STAGE2_ORF_TEMPLATES_GTF = f"{RESULTS_DIR}/cache/stage2/01_orfanage_templates.gtf"
     _STAGE2_ORF_OUT_GTF = f"{RESULTS_DIR}/cache/stage2/02_orfanage_cds.gtf"
@@ -178,7 +178,7 @@ else:
     rule stage2_jcc_posthoc_surgery:
         input:
             gtf=STAGE1_GTF,
-            guide=STAGE0_GTF,
+            guide=MERGE_BACKBONE_GTF,
             fasta=FASTA_FILE,
             stage1_jcc=f"{RESULTS_DIR}/jcc/stage1/cohort.gene_jcc.tsv",
             digests=[f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz" for sid in SHORT_RNA_IDS],
@@ -194,7 +194,7 @@ else:
         threads:
             rule_res("posthoc_surgery", "threads", 8)
         resources:
-            mem_mb=rule_res("posthoc_surgery", "mem_mb", 16000),
+            mem_mb=rule_res("posthoc_surgery", "mem_mb", 24000),
             runtime_min=rule_res("posthoc_surgery", "runtime_min", 120)
         conda:
             workflow_file("envs/annotcleaner.yaml")
@@ -276,7 +276,7 @@ else:
         rule stage2_prepare_td2_after_orfanage:
             input:
                 gtf=_STAGE2_POST_SURGERY_GTF,
-                guide=STAGE0_GTF,
+                guide=MERGE_BACKBONE_GTF,
                 orfanage_gtf=_STAGE2_ORF_OUT_GTF,
                 fasta=FASTA_FILE
             output:
@@ -357,7 +357,7 @@ else:
     rule stage2_finalize_external_cds_and_qc:
         input:
             gtf=_STAGE2_POST_SURGERY_GTF,
-            guide=STAGE0_GTF,
+            guide=MERGE_BACKBONE_GTF,
             fasta=FASTA_FILE,
             digests=[f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz" for sid in SHORT_RNA_IDS],
             peaks=([PEAKS_CATALOG_JSON] if END_CALLING_ACTIVE else []),
@@ -371,7 +371,7 @@ else:
             f"{RESULTS_DIR}/logs/surgery/stage2_finalize_cds_qc.log"
         threads: 4
         resources:
-            mem_mb=12000,
+            mem_mb=16000,
             runtime_min=60
         conda:
             workflow_file("envs/annotcleaner.yaml")
@@ -408,42 +408,55 @@ else:
             """
 
 
-rule compile_jcc_trajectory_report:
-    input:
-        g0=STAGE0_GTF,
-        j0=f"{RESULTS_DIR}/jcc/stage0/cohort.gene_jcc.tsv",
-        g1=STAGE1_GTF,
-        j1=f"{RESULTS_DIR}/jcc/stage1/cohort.gene_jcc.tsv",
-        g2=STAGE2_GTF,
-        j2=f"{RESULTS_DIR}/jcc/stage2/cohort.gene_jcc.tsv"
-    output:
-        summary=f"{RESULTS_DIR}/jcc/jcc_trajectory_summary.tsv",
-        genes=f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
-        plot=f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png"
-    log:
-        f"{RESULTS_DIR}/logs/jcc/trajectory_report.log"
-    threads: 2
-    resources:
-        mem_mb=8000,
-        runtime_min=60
-    conda:
-        workflow_file("envs/annotcleaner.yaml")
-    params:
-        cli=stage_annotcleaner_cli(),
-        route=ROUTE
-    shell:
-        """
-        set -euo pipefail
-        mkdir -p $(dirname {output.summary:q}) $(dirname {log:q})
-        python {params.cli:q} report-trajectory \
-            --stage0-gtf {input.g0:q} \
-            --stage0-jcc {input.j0:q} \
-            --stage1-gtf {input.g1:q} \
-            --stage1-jcc {input.j1:q} \
-            --stage2-gtf {input.g2:q} \
-            --stage2-jcc {input.j2:q} \
-            --route {params.route:q} \
-            --out-summary {output.summary:q} \
-            --out-genes {output.genes:q} \
-            --out-plot {output.plot:q} > {log:q} 2>&1
-        """
+if JCC_EVAL_ACTIVE:
+    rule compile_jcc_trajectory_report:
+        input:
+            g0=STAGE0_GTF,
+            j0=f"{RESULTS_DIR}/jcc/stage0/cohort.gene_jcc.tsv",
+            g1a=([STAGE1A_PRUNED_GTF] if SCORE_PRUNED_STAGE_JCC else []),
+            j1a=([f"{RESULTS_DIR}/jcc/stage1a/cohort.gene_jcc.tsv"] if SCORE_PRUNED_STAGE_JCC else []),
+            g1=([] if ROUTE == "trim_reference" else [STAGE1_GTF]),
+            j1=([] if ROUTE == "trim_reference" else [f"{RESULTS_DIR}/jcc/stage1/cohort.gene_jcc.tsv"]),
+            g2=STAGE2_GTF,
+            j2=f"{RESULTS_DIR}/jcc/stage2/cohort.gene_jcc.tsv"
+        output:
+            summary=f"{RESULTS_DIR}/jcc/jcc_trajectory_summary.tsv",
+            genes=f"{RESULTS_DIR}/jcc/jcc_gene_trajectories.tsv",
+            plot=f"{RESULTS_DIR}/jcc/jcc_trajectory_overview.png"
+        log:
+            f"{RESULTS_DIR}/logs/jcc/trajectory_report.log"
+        threads: 2
+        resources:
+            mem_mb=8000,
+            runtime_min=60
+        conda:
+            workflow_file("envs/annotcleaner.yaml")
+        params:
+            cli=stage_annotcleaner_cli(),
+            route=ROUTE,
+            stage1a_args=(
+                f"--stage1a-gtf '{STAGE1A_PRUNED_GTF}' --stage1a-jcc '{RESULTS_DIR}/jcc/stage1a/cohort.gene_jcc.tsv'"
+                if SCORE_PRUNED_STAGE_JCC
+                else ""
+            ),
+            stage1_args=(
+                ""
+                if ROUTE == "trim_reference"
+                else f"--stage1-gtf '{STAGE1_GTF}' --stage1-jcc '{RESULTS_DIR}/jcc/stage1/cohort.gene_jcc.tsv'"
+            )
+        shell:
+            """
+            set -euo pipefail
+            mkdir -p $(dirname {output.summary:q}) $(dirname {log:q})
+            python {params.cli:q} report-trajectory \
+                --stage0-gtf {input.g0:q} \
+                --stage0-jcc {input.j0:q} \
+                {params.stage1a_args} \
+                {params.stage1_args} \
+                --stage2-gtf {input.g2:q} \
+                --stage2-jcc {input.j2:q} \
+                --route {params.route:q} \
+                --out-summary {output.summary:q} \
+                --out-genes {output.genes:q} \
+                --out-plot {output.plot:q} > {log:q} 2>&1
+            """

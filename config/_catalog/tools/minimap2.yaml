@@ -16,6 +16,8 @@ params:
   secondary: false
   # Max intron length (-G)
   max_intron_len: "200k"
+  # Query bases loaded per batch (-K); larger batches reduce multi-thread barrier stalls on long reads
+  minibatch_size: "1G"
   # Annotated junction bonus applied when modules.alignment.use_splice_guide is true
   junc_bonus: 9
 

@@ -31,7 +31,12 @@ if importlib.util.find_spec("fastjcc") is None:
 from fastjcc.bias import FragmentBiasModel
 from fastjcc.cli import main as fastjcc_cli_main
 
-from annotcleaner.bam_digest import SampleBamDigest, build_sample_bam_digest
+from annotcleaner.bam_digest import (
+    DigestInput,
+    LazyBamDigest,
+    SampleBamDigest,
+    build_sample_bam_digest,
+)
 from annotcleaner.cds_restore import (
     apply_orfanage_cds_gtf,
     call_transcriptome_cds,
@@ -40,12 +45,16 @@ from annotcleaner.cds_restore import (
 )
 from annotcleaner.end_attribution import attribute_ends_to_transcriptome
 from annotcleaner.end_caller import EndPeakCatalog, call_tss_and_cpas_peaks
-from annotcleaner.gtf_graph import load_gtf
+from annotcleaner.gtf_graph import TranscriptomeGTF, load_gtf
 from annotcleaner.jcc_surgery import run_jcc_guided_posthoc_surgery
 from annotcleaner.merge_engine import merge_sample_assemblies
 from annotcleaner.prune_engine import prune_transcriptome_against_evidence
 from annotcleaner.reporting import summarize_jcc_trajectory
-from annotcleaner.structural_qc import classify_transcriptome_structure
+from annotcleaner.structural_qc import (
+    ReferenceSpliceIndex,
+    classify_transcriptome_structure,
+)
+from annotcleaner.trim_engine import trim_reference_transcriptome
 from params import effective_minimap2_preset
 from refs import catalog_gtf_path, fasta_path
 
@@ -82,6 +91,15 @@ def _load_digests(digest_dir: Path, sample_rows: List[Dict[str, str]]) -> List[S
     return out
 
 
+def _lazy_digests(digest_dir: Path, sample_rows: List[Dict[str, str]]) -> List[LazyBamDigest]:
+    out: List[LazyBamDigest] = []
+    for r in sample_rows:
+        p = digest_dir / f"{r['sample_id']}.digest.npz"
+        if p.exists():
+            out.append(LazyBamDigest(path=p, sample_id=r["sample_id"]))
+    return out
+
+
 def cmd_normalize_reference(args: argparse.Namespace) -> int:
     tg = load_gtf(args.gtf, drop_unstranded=True, min_spliced_length=1)
     tg.write_gtf(args.output, emit_utrs=True)
@@ -89,32 +107,34 @@ def cmd_normalize_reference(args: argparse.Namespace) -> int:
 
 
 def cmd_gtf_to_junc_bed(args: argparse.Namespace) -> int:
-    """Export multi-exon transcripts in standard 12-column BED12 format for `minimap2 --junc-bed`."""
+    """Export deduplicated splice junctions as minimal 2-block BED12 records for `minimap2 --junc-bed`."""
     tg = load_gtf(args.gtf, drop_unstranded=True, min_spliced_length=1)
     out_p = Path(args.output)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    rows = []
+    seen_introns: set[tuple[str, int, int, str]] = set()
     for tx in tg.iter_transcripts():
-        if len(tx.exons) < 2:
+        exons = tx.exons
+        if len(exons) < 2:
             continue
-        c_start = tx.start - 1
-        c_end = tx.end
-        b_cnt = len(tx.exons)
-        b_sizes = ",".join(str(e - s + 1) for s, e in tx.exons)
-        b_starts = ",".join(str(s - tx.start) for s, e in tx.exons)
-        rows.append(
-            (
-                tx.chrom,
-                c_start,
-                c_end,
-                f"{tx.chrom}\t{c_start}\t{c_end}\t{tx.transcript_id}\t0\t{tx.strand}\t"
-                f"{c_start}\t{c_end}\t0\t{b_cnt}\t{b_sizes}\t{b_starts}\n",
-            )
-        )
-    rows.sort(key=lambda item: (item[0], item[1], item[2]))
+        chrom = tx.chrom
+        strand = tx.strand
+        for idx in range(len(exons) - 1):
+            intron_s0 = int(exons[idx][1])
+            intron_e0 = int(exons[idx + 1][0]) - 1
+            if intron_s0 < 1 or intron_e0 <= intron_s0:
+                continue
+            seen_introns.add((chrom, intron_s0, intron_e0, strand))
+
+    ordered = sorted(seen_introns)
     with out_p.open("w", encoding="utf-8", newline="\n") as fh:
-        for _, _, _, line in rows:
-            fh.write(line)
+        for idx, (chrom, intron_s0, intron_e0, strand) in enumerate(ordered, start=1):
+            c_start = intron_s0 - 1
+            c_end = intron_e0 + 1
+            b2_rel = intron_e0 - c_start
+            fh.write(
+                f"{chrom}\t{c_start}\t{c_end}\tjunc_{idx}\t0\t{strand}\t"
+                f"{c_start}\t{c_end}\t0\t2\t1,1\t0,{b2_rel}\n"
+            )
     return 0
 
 
@@ -184,10 +204,12 @@ def cmd_call_ends(args: argparse.Namespace) -> int:
 def cmd_prune_stage1(args: argparse.Namespace) -> int:
     cfg, rows, conds = _load_resolved_and_samples(args.configfile)
     p_cfg = module_config(cfg, "pruning")
-    sr_digests = _load_digests(Path(args.digest_dir), short_rna_samples(rows))
+    sr_digests = _lazy_digests(Path(args.digest_dir), short_rna_samples(rows))
+    lr_digests = _lazy_digests(Path(args.digest_dir), long_rna_samples(rows))
+    active_gene_ids: set[str] = set()
 
     tg = load_gtf(args.gtf)
-    pruned, audit_df, eb_res = prune_transcriptome_against_evidence(
+    pruned, audit_df, _ = prune_transcriptome_against_evidence(
         gtf=tg,
         digests=sr_digests,
         sample_conditions=conds,
@@ -205,28 +227,41 @@ def cmd_prune_stage1(args: argparse.Namespace) -> int:
         min_gene_sj_for_unique_prune=int(p_cfg.get("min_gene_sj_for_unique_prune", 15)),
         collapse_contained_subchains=bool(p_cfg.get("collapse_contained_subchains", True)),
         unexpressed_genes=str(p_cfg.get("unexpressed_genes", "keep_canonical")),
+        long_digests=lr_digests,
+        out_active_gene_ids=active_gene_ids,
+        build_bins_df=False,
+        stream_bins_tsv=args.out_bins,
     )
+    del tg
 
     if args.peaks_json and Path(args.peaks_json).exists():
         cat = EndPeakCatalog.load_json(args.peaks_json)
         att_cfg = module_config(cfg, "end_calling").get("attribution") or {}
+        sr_rle = [d.load(load_rle=True, load_sjs=False, load_ends=False) for d in sr_digests]
         pruned = attribute_ends_to_transcriptome(
             pruned,
             cat,
-            short_digests=sr_digests,
+            short_digests=sr_rle,
             min_covariation_r2=float(att_cfg.get("min_covariation_r2", 0.60)),
             min_secondary_tandem_usage=float(att_cfg.get("min_secondary_tandem_usage", 0.10)),
             max_tandem_isoforms_per_end=int(att_cfg.get("max_tandem_isoforms_per_end", 2)),
             short_read_utr_guard=bool(att_cfg.get("short_read_utr_guard", True)),
             short_read_utr_guard_ratio=float(att_cfg.get("short_read_utr_guard_ratio", 0.35)),
         )
+        del sr_rle
 
     pruned.write_gtf(args.out_gtf)
+    if args.out_active_gtf:
+        active_genes = {
+            gid: gloc for gid, gloc in pruned.genes.items() if gid in active_gene_ids
+        }
+        if not active_genes:
+            active_genes = dict(pruned.genes)
+        TranscriptomeGTF(genes=active_genes, chrom_order=pruned.chrom_order).write_gtf(
+            args.out_active_gtf
+        )
     Path(args.out_audit).parent.mkdir(parents=True, exist_ok=True)
     audit_df.to_csv(args.out_audit, sep="\t", index=False)
-    if args.out_bins:
-        Path(args.out_bins).parent.mkdir(parents=True, exist_ok=True)
-        eb_res.exon_bins_df.to_csv(args.out_bins, sep="\t", index=False)
     return 0
 
 
@@ -253,12 +288,12 @@ def cmd_merge_assemblies(args: argparse.Namespace) -> int:
     )
 
     sr_digests = (
-        _load_digests(Path(args.digest_dir), short_rna_samples(rows))
+        _lazy_digests(Path(args.digest_dir), short_rna_samples(rows))
         if (args.digest_dir and not args.preguide_only)
         else []
     )
     lr_digests = (
-        _load_digests(Path(args.digest_dir), long_rna_samples(rows))
+        _lazy_digests(Path(args.digest_dir), long_rna_samples(rows))
         if (args.digest_dir and not args.preguide_only)
         else []
     )
@@ -285,15 +320,27 @@ def cmd_merge_assemblies(args: argparse.Namespace) -> int:
         filter_splice_artifacts=bool(m_cfg.get("filter_splice_artifacts", True)),
         min_novel_intron_bp=int(m_cfg.get("min_novel_intron_bp", 25)),
         min_short_read_sj_rescue=int(m_cfg.get("min_short_read_sj_rescue", 3)),
-        rescue_catalog_loci=bool(m_cfg.get("rescue_catalog_loci", True)),
+        rescue_catalog_loci=bool(
+            m_cfg.get(
+                "rescue_catalog_loci",
+                str(cfg.get("route") or "").strip() != "prune_then_augment",
+            )
+        ),
     )
 
     Path(args.out_merge_report).parent.mkdir(parents=True, exist_ok=True)
     rep_df.to_csv(args.out_merge_report, sep="\t", index=False)
 
     audit_df = pd.DataFrame()
-    if not args.preguide_only and module_enabled(cfg, "pruning") and sr_digests:
+    if not args.preguide_only and module_enabled(cfg, "pruning") and (sr_digests or lr_digests):
         p_cfg = module_config(cfg, "pruning")
+        do_filter_art = bool(m_cfg.get("filter_splice_artifacts", True))
+        ref_idx = (
+            ReferenceSpliceIndex.build(guide, catalog)
+            if (do_filter_art and (guide is not None or catalog is not None))
+            else None
+        )
+        del guide, catalog
         merged, audit_df, _ = prune_transcriptome_against_evidence(
             gtf=merged,
             digests=sr_digests,
@@ -312,27 +359,33 @@ def cmd_merge_assemblies(args: argparse.Namespace) -> int:
             min_gene_sj_for_unique_prune=int(p_cfg.get("min_gene_sj_for_unique_prune", 15)),
             collapse_contained_subchains=bool(p_cfg.get("collapse_contained_subchains", True)),
             unexpressed_genes="keep_all",
-            reference_gtf=guide,
-            catalog_gtf=catalog,
             fasta_path=fasta_path(cfg),
-            filter_novel_splice_artifacts=bool(m_cfg.get("filter_splice_artifacts", True)),
+            filter_novel_splice_artifacts=do_filter_art,
             min_novel_intron_bp=int(m_cfg.get("min_novel_intron_bp", 25)),
             min_short_read_sj_rescue=int(m_cfg.get("min_short_read_sj_rescue", 3)),
+            long_digests=lr_digests,
+            build_bins_df=False,
+            ref_splice_index=ref_idx,
         )
+        del ref_idx
+    else:
+        del guide, catalog
 
     if not args.preguide_only and args.peaks_json and Path(args.peaks_json).exists():
         cat = EndPeakCatalog.load_json(args.peaks_json)
         att_cfg = module_config(cfg, "end_calling").get("attribution") or {}
+        sr_rle = [d.load(load_rle=True, load_sjs=False, load_ends=False) for d in sr_digests]
         merged = attribute_ends_to_transcriptome(
             merged,
             cat,
-            short_digests=sr_digests,
+            short_digests=sr_rle,
             min_covariation_r2=float(att_cfg.get("min_covariation_r2", 0.60)),
             min_secondary_tandem_usage=float(att_cfg.get("min_secondary_tandem_usage", 0.10)),
             max_tandem_isoforms_per_end=int(att_cfg.get("max_tandem_isoforms_per_end", 2)),
             short_read_utr_guard=bool(att_cfg.get("short_read_utr_guard", True)),
             short_read_utr_guard_ratio=float(att_cfg.get("short_read_utr_guard_ratio", 0.35)),
         )
+        del sr_rle
 
     merged.write_gtf(args.out_gtf)
     if args.out_audit:
@@ -451,7 +504,7 @@ def _run_cds_and_structural_qc(
     target_gtf,
     guide,
     catalog,
-    sr_digests: List[SampleBamDigest],
+    sr_digests: List[DigestInput],
     peak_cat: Optional[EndPeakCatalog],
     orfanage_gtf: Optional[str] = None,
     td2_pep: Optional[str] = None,
@@ -499,7 +552,7 @@ def cmd_jcc_surgery(args: argparse.Namespace) -> int:
     cfg, rows, conds = _load_resolved_and_samples(args.configfile)
     s_cfg = module_config(cfg, "posthoc_surgery")
     sr_rows = short_rna_samples(rows)
-    sr_digests = _load_digests(Path(args.digest_dir), sr_rows)
+    sr_digests = _lazy_digests(Path(args.digest_dir), sr_rows)
 
     bias_dir = Path(args.bias_dir)
     bias_models: Dict[str, FragmentBiasModel] = {}
@@ -627,7 +680,7 @@ def cmd_prepare_td2_fasta(args: argparse.Namespace) -> int:
 def cmd_finalize_stage2(args: argparse.Namespace) -> int:
     """Merge external `ORFanage` / `TD2` CDS calls and emit final SQANTI3 structural classification & final GTF."""
     cfg, rows, _ = _load_resolved_and_samples(args.configfile)
-    sr_digests = _load_digests(Path(args.digest_dir), short_rna_samples(rows))
+    sr_digests = _lazy_digests(Path(args.digest_dir), short_rna_samples(rows))
     peak_cat = (
         EndPeakCatalog.load_json(args.peaks_json)
         if (args.peaks_json and Path(args.peaks_json).exists())
@@ -660,26 +713,163 @@ def cmd_finalize_stage2(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_trim_reference(args: argparse.Namespace) -> int:
+    """Execute strict 1-to-1 multi-modal power-gated terminal trimming (`route: trim_reference`)."""
+    cfg, rows, conds = _load_resolved_and_samples(args.configfile)
+    t_cfg = module_config(cfg, "terminal_trimming")
+    p_cfg = module_config(cfg, "pruning")
+
+    sr_rows = short_rna_samples(rows)
+    lr_rows = long_rna_samples(rows)
+    e5_rows = end_5p_samples(rows)
+    e3_rows = end_3p_samples(rows)
+
+    digest_dir = Path(args.digest_dir)
+    sr_digests = _lazy_digests(digest_dir, sr_rows)
+    lr_digests = _lazy_digests(digest_dir, lr_rows)
+    peak_cat = (
+        EndPeakCatalog.load_json(args.peaks_json)
+        if (args.peaks_json and Path(args.peaks_json).exists())
+        else None
+    )
+
+    orig_gtf = load_gtf(args.gtf)
+    if bool(t_cfg.get("enabled", True)):
+        trimmed_gtf, audit_df = trim_reference_transcriptome(
+            gtf=orig_gtf,
+            fasta_path=fasta_path(cfg),
+            sample_conditions=conds,
+            short_digests=sr_digests,
+            long_digests=lr_digests,
+            peak_catalog=peak_cat,
+            end_5p_sample_ids=[r["sample_id"] for r in e5_rows],
+            end_3p_sample_ids=[r["sample_id"] for r in e3_rows],
+            long_rna_sample_ids=[r["sample_id"] for r in lr_rows],
+            ends=str(t_cfg.get("ends", "auto")),
+            allow_extension=bool(t_cfg.get("allow_extension", False)),
+            min_end_seq_reads=int(t_cfg.get("min_end_seq_reads", 25)),
+            min_lr_end_reads=int(t_cfg.get("min_lr_end_reads", 10)),
+            min_proximal_sr_depth=float(t_cfg.get("min_proximal_sr_depth", 20.0)),
+            min_proximal_lr_depth=float(t_cfg.get("min_proximal_lr_depth", 10.0)),
+            min_trim_bp=int(t_cfg.get("min_trim_bp", 75)),
+            min_peak_trim_bp=int(t_cfg.get("min_peak_trim_bp", 25)),
+            min_retained_terminal_bp=int(t_cfg.get("min_retained_terminal_bp", 35)),
+            min_distal_peak_usage=float(t_cfg.get("min_distal_peak_usage", 0.15)),
+            min_step_drop_ratio=float(t_cfg.get("min_step_drop_ratio", 4.0)),
+            pelt_penalty=float(t_cfg.get("pelt_penalty", 12.0)),
+            short_read_utr_guard=bool(t_cfg.get("short_read_utr_guard", True)),
+            short_read_utr_guard_ratio=float(t_cfg.get("short_read_utr_guard_ratio", 0.35)),
+            exon_bin_size_bp=int(p_cfg.get("exon_bin_size_bp", t_cfg.get("exon_bin_size_bp", 100))),
+            intron_bin_size_bp=int(p_cfg.get("intron_bin_size_bp", t_cfg.get("intron_bin_size_bp", 300))),
+            fdr=float(p_cfg.get("fdr", t_cfg.get("fdr", 0.05))),
+            coverage_floor=float(p_cfg.get("coverage_floor", t_cfg.get("coverage_floor", 2.0))),
+            intronic_mad_factor=float(
+                p_cfg.get("intronic_mad_factor", t_cfg.get("intronic_mad_factor", 1.5))
+            ),
+        )
+    else:
+        trimmed_gtf = orig_gtf
+        audit_df = pd.DataFrame()
+
+    # Keep all original CDSs strictly intact (`cds_calling.enabled` defaults to false on trim_reference)
+    cfg_no_ab_initio = dict(cfg)
+    mods_copy = dict(cfg.get("modules") or {})
+    cds_copy = dict(mods_copy.get("cds_calling") or {})
+    cds_copy.setdefault("enabled", False)
+    cds_copy["ab_initio_novel"] = False
+    mods_copy["cds_calling"] = cds_copy
+    cfg_no_ab_initio["modules"] = mods_copy
+
+    trimmed_gtf, cds_df, struct_df = _run_cds_and_structural_qc(
+        cfg=cfg_no_ab_initio,
+        target_gtf=trimmed_gtf,
+        guide=orig_gtf,
+        catalog=None,
+        sr_digests=sr_digests,
+        peak_cat=peak_cat,
+        prepare_external_only=False,
+    )
+
+    trimmed_gtf.write_gtf(args.out_gtf, emit_utrs=True)
+    Path(args.out_audit).parent.mkdir(parents=True, exist_ok=True)
+    audit_df.to_csv(args.out_audit, sep="\t", index=False)
+    if args.out_cds_audit:
+        Path(args.out_cds_audit).parent.mkdir(parents=True, exist_ok=True)
+        cds_df.to_csv(args.out_cds_audit, sep="\t", index=False)
+    if args.out_structural_qc:
+        Path(args.out_structural_qc).parent.mkdir(parents=True, exist_ok=True)
+        struct_df.to_csv(args.out_structural_qc, sep="\t", index=False)
+    return 0
+
+
 def cmd_report_trajectory(args: argparse.Namespace) -> int:
     g0 = load_gtf(args.stage0_gtf)
-    g1 = load_gtf(args.stage1_gtf)
     g2 = load_gtf(args.stage2_gtf)
-    s1_label = (
-        "Stage 1: Pruned Reference"
-        if args.route == "prune_reference"
-        else "Stage 1: StringTie3 Augmented"
+
+    has_1 = bool(
+        args.stage1_gtf
+        and args.stage1_jcc
+        and Path(args.stage1_gtf).exists()
+        and Path(args.stage1_jcc).exists()
     )
-    summarize_jcc_trajectory(
-        stage_cohort_tsvs=[
+    has_1a = bool(
+        has_1
+        and args.stage1a_gtf
+        and args.stage1a_jcc
+        and Path(args.stage1a_gtf).exists()
+        and Path(args.stage1a_jcc).exists()
+    )
+    if has_1a:
+        g1a = load_gtf(args.stage1a_gtf)
+        g1 = load_gtf(args.stage1_gtf)
+        stage_tsvs = [
+            ("stage0", "Stage 0: Initial Reference", args.stage0_jcc),
+            ("stage1a", "Stage 1a: Pruned Reference", args.stage1a_jcc),
+            ("stage1", "Stage 1b: Pruned + StringTie3", args.stage1_jcc),
+            ("stage2", "Stage 2: JCC-Refined Final", args.stage2_jcc),
+        ]
+        stage_counts = {
+            "stage0": (g0.n_genes, g0.n_transcripts),
+            "stage1a": (g1a.n_genes, g1a.n_transcripts),
+            "stage1": (g1.n_genes, g1.n_transcripts),
+            "stage2": (g2.n_genes, g2.n_transcripts),
+        }
+    elif has_1:
+        g1 = load_gtf(args.stage1_gtf)
+        if args.route == "prune_reference":
+            s1_label = "Stage 1: Pruned Reference"
+        elif args.route == "prune_then_augment":
+            s1_label = "Stage 1: Pruned + StringTie3"
+        else:
+            s1_label = "Stage 1: StringTie3 Augmented"
+        stage_tsvs = [
             ("stage0", "Stage 0: Initial Reference", args.stage0_jcc),
             ("stage1", s1_label, args.stage1_jcc),
             ("stage2", "Stage 2: JCC-Refined Final", args.stage2_jcc),
-        ],
-        stage_gtf_counts={
+        ]
+        stage_counts = {
             "stage0": (g0.n_genes, g0.n_transcripts),
             "stage1": (g1.n_genes, g1.n_transcripts),
             "stage2": (g2.n_genes, g2.n_transcripts),
-        },
+        }
+    else:
+        s2_label = (
+            "Final: Trimmed Reference"
+            if args.route == "trim_reference"
+            else "Stage 2: Final Cleaned"
+        )
+        stage_tsvs = [
+            ("stage0", "Stage 0: Initial Reference", args.stage0_jcc),
+            ("stage2", s2_label, args.stage2_jcc),
+        ]
+        stage_counts = {
+            "stage0": (g0.n_genes, g0.n_transcripts),
+            "stage2": (g2.n_genes, g2.n_transcripts),
+        }
+
+    summarize_jcc_trajectory(
+        stage_cohort_tsvs=stage_tsvs,
+        stage_gtf_counts=stage_counts,
         output_summary_tsv=args.out_summary,
         output_gene_trajectory_tsv=args.out_genes,
         output_plot_png=args.out_plot,
@@ -723,6 +913,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prn.add_argument("--gtf", required=True)
     p_prn.add_argument("--digest-dir", required=True)
     p_prn.add_argument("--out-gtf", required=True)
+    p_prn.add_argument("--out-active-gtf", default=None)
     p_prn.add_argument("--out-audit", required=True)
     p_prn.add_argument("--out-bins", default=None)
     p_prn.add_argument("--peaks-json", default=None)
@@ -784,11 +975,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--out-cds-audit", required=True)
     p_fin.add_argument("--out-structural-qc", required=True)
 
+    p_trm = sub.add_parser("trim-reference")
+    p_trm.add_argument("--configfile", required=True)
+    p_trm.add_argument("--gtf", required=True)
+    p_trm.add_argument("--digest-dir", required=True)
+    p_trm.add_argument("--out-gtf", required=True)
+    p_trm.add_argument("--out-audit", required=True)
+    p_trm.add_argument("--out-cds-audit", default=None)
+    p_trm.add_argument("--out-structural-qc", default=None)
+    p_trm.add_argument("--peaks-json", default=None)
+
     p_rep = sub.add_parser("report-trajectory")
     p_rep.add_argument("--stage0-gtf", required=True)
     p_rep.add_argument("--stage0-jcc", required=True)
-    p_rep.add_argument("--stage1-gtf", required=True)
-    p_rep.add_argument("--stage1-jcc", required=True)
+    p_rep.add_argument("--stage1a-gtf", default=None)
+    p_rep.add_argument("--stage1a-jcc", default=None)
+    p_rep.add_argument("--stage1-gtf", default=None)
+    p_rep.add_argument("--stage1-jcc", default=None)
     p_rep.add_argument("--stage2-gtf", required=True)
     p_rep.add_argument("--stage2-jcc", required=True)
     p_rep.add_argument("--route", required=True)
@@ -813,6 +1016,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "jcc-surgery": cmd_jcc_surgery,
         "prepare-td2-fasta": cmd_prepare_td2_fasta,
         "finalize-stage2": cmd_finalize_stage2,
+        "trim-reference": cmd_trim_reference,
         "report-trajectory": cmd_report_trajectory,
     }
     return dispatch[args.subcommand](args)

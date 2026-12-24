@@ -13,8 +13,11 @@ from collections import defaultdict
 from collections.abc import Mapping
 from copy import deepcopy
 import csv
+import gzip
 import io
 from pathlib import Path
+import re
+import struct
 import sys
 from typing import Any
 
@@ -45,6 +48,7 @@ SHORT_ALIGN_ROLES = {"short_rna", "end_5p", "end_3p"}
 
 MULTI_STAGE_TOOL_SECTIONS: dict[str, set[str]] = {
     "cutadapt": {"demultiplex", "trim"},
+    "isoseq": {"ccs", "skera", "lima", "refine"},
     "kallisto": {"index", "quant"},
     "minimap2": {"index", "align"},
     "samtools": {"sort", "collate", "filter"},
@@ -59,11 +63,17 @@ ADAPTER_TOOL_KEYS = {
     "cutadapt": {"adapter_r1", "adapter_r2", "front_r1", "front_r2"},
 }
 
-ALLOWED_ROUTES = {"prune_reference", "augment_reference"}
+ALLOWED_ROUTES = {
+    "prune_reference",
+    "augment_reference",
+    "prune_then_augment",
+    "trim_reference",
+}
 ALLOWED_ROLES = {"short_rna", "long_rna", "end_5p", "end_3p"}
 ALLOWED_STRANDS = {"reverse", "forward", "unstranded", "auto"}
 ALLOWED_QUANT_ENGINES = {"salmon_bam", "salmon_fastq", "kallisto"}
 ALLOWED_UNEXPRESSED_POLICIES = {"keep_canonical", "keep_all", "drop"}
+ALLOWED_TERMINAL_TRIM_ENDS = {"auto", "3p_only", "both"}
 ALLOWED_ASSEMBLY_MODES = {
     "auto",
     "short_only",
@@ -80,6 +90,40 @@ ALLOWED_LR_CHEMISTRIES = {"auto", "ont_drna", "isoseq", "ont_cdna"}
 ALLOWED_TRIMMING_TOOLS = {"fastp", "cutadapt"}
 ALLOWED_ADAPTER_MODES = {"auto", "sequences", "explicit", "none"}
 ALLOWED_CDS_ENGINES = {"native", "orfanage", "td2", "orfanage_then_td2"}
+ALLOWED_PACBIO_STAGES = {
+    "auto",
+    "subreads",
+    "hifi",
+    "kinnex_mas8",
+    "kinnex_mas16",
+    "flnc",
+}
+EXPLICIT_PACBIO_STAGES = ALLOWED_PACBIO_STAGES - {"auto"}
+
+
+def _inspect_bam_n_ref(bam_path: str | Path) -> dict[str, Any]:
+    """Pure-stdlib BGZF BAM header inspector returning `{'is_bam': bool, 'n_ref': int}`."""
+    p = Path(bam_path)
+    if not p.is_file():
+        return {"is_bam": False, "n_ref": 0}
+    try:
+        with p.open("rb") as raw_fh:
+            if raw_fh.read(2) != b"\x1f\x8b":
+                return {"is_bam": False, "n_ref": 0}
+        with gzip.open(p, "rb") as fh:
+            if fh.read(4) != b"BAM\x01":
+                return {"is_bam": False, "n_ref": 0}
+            l_text_b = fh.read(4)
+            if len(l_text_b) < 4:
+                return {"is_bam": False, "n_ref": 0}
+            l_text = struct.unpack("<I", l_text_b)[0]
+            fh.read(l_text)
+            n_ref_b = fh.read(4)
+            if len(n_ref_b) < 4:
+                return {"is_bam": False, "n_ref": 0}
+            return {"is_bam": True, "n_ref": int(struct.unpack("<I", n_ref_b)[0])}
+    except Exception:
+        return {"is_bam": False, "n_ref": 0}
 
 
 def require_yaml() -> None:
@@ -229,6 +273,39 @@ def module_enabled(config: Mapping[str, Any], name: str) -> bool:
     return bool(_mod(config, name).get("enabled", False))
 
 
+def _module_tri_state(
+    config: Mapping[str, Any], name: str, default: str = "false"
+) -> str:
+    mod = (config.get("modules") or {}).get(name)
+    if not isinstance(mod, Mapping) or "enabled" not in mod:
+        return default
+    val = mod.get("enabled")
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if val is None:
+        return "false"
+    s = str(val).strip().lower()
+    if s in {"true", "yes", "1", "on"}:
+        return "true"
+    if s in {"false", "no", "0", "off", ""}:
+        return "false"
+    if s == "auto":
+        return "auto"
+    return s
+
+
+def _jcc_evaluation_active(config: Mapping[str, Any], has_short_rna: bool) -> bool:
+    st = _module_tri_state(config, "jcc_evaluation", default="false")
+    return st == "true" or (st == "auto" and has_short_rna)
+
+
+def _quantification_active(config: Mapping[str, Any], has_short_rna: bool) -> bool:
+    if _jcc_evaluation_active(config, has_short_rna):
+        return True
+    st = _module_tri_state(config, "quantification", default="false")
+    return st == "true" or (st == "auto" and has_short_rna)
+
+
 def _resolve_ref_path(config: Mapping[str, Any], value: str | None) -> Path | None:
     raw = (value or "").strip() if isinstance(value, str) else ""
     if not raw:
@@ -321,6 +398,8 @@ def load_samples(
             cleaned["unit_id"] = "unit1"
         for col in (
             "bam",
+            "pacbio_bam",
+            "pacbio_stage",
             "layout",
             "fastq_1",
             "fastq_2",
@@ -331,6 +410,8 @@ def load_samples(
             "long_read_preset",
         ):
             cleaned.setdefault(col, "")
+        cleaned["raw_pacbio_stage"] = cleaned.get("pacbio_stage", "")
+        cleaned["pacbio_stage"] = cleaned.get("pacbio_stage", "").strip().lower()
         cleaned["raw_sra_layout"] = cleaned.get("sra_layout", "")
         cleaned["sra_layout"] = cleaned.get("sra_layout", "").strip().lower()
         cleaned["raw_layout"] = cleaned.get("layout", "")
@@ -339,10 +420,19 @@ def load_samples(
         cleaned["strandedness"] = _normalize_strandedness(
             cleaned.get("strandedness", "auto")
         )
-        for path_col in ("bam", "fastq_1", "fastq_2", "sj_tab"):
+        for path_col in ("bam", "pacbio_bam", "fastq_1", "fastq_2", "sj_tab"):
             cleaned[f"resolved_{path_col}"] = _resolve_opt_path(
                 cleaned.get(path_col, ""), root
             )
+        uses_pb = bool(cleaned["resolved_pacbio_bam"]) or (
+            bool(cleaned.get("sra_id", "").strip())
+            and bool(cleaned["pacbio_stage"])
+            and not bool(cleaned["resolved_bam"])
+            and not bool(cleaned["resolved_fastq_1"])
+        )
+        cleaned["uses_isoseq_preprocess"] = "1" if uses_pb else ""
+        if uses_pb and cleaned["strandedness"] in {"", "auto"}:
+            cleaned["strandedness"] = "forward"
         rows.append(cleaned)
     return rows, fields
 
@@ -387,15 +477,47 @@ def _sample_has_bam(row: dict[str, str]) -> bool:
     return bool(row.get("resolved_bam", "").strip())
 
 
+def _row_has_pacbio_bam(row: dict[str, str]) -> bool:
+    return (not _sample_has_bam(row)) and bool(row.get("resolved_pacbio_bam", "").strip())
+
+
+def _row_has_pacbio_sra(row: dict[str, str]) -> bool:
+    return (
+        (not _sample_has_bam(row))
+        and (not _row_has_pacbio_bam(row))
+        and (not bool(row.get("resolved_fastq_1", "").strip()))
+        and bool(row.get("sra_id", "").strip())
+        and bool(row.get("pacbio_stage", "").strip())
+    )
+
+
+def _row_needs_isoseq_preprocess(row: dict[str, str]) -> bool:
+    return _row_has_pacbio_bam(row) or _row_has_pacbio_sra(row)
+
+
+def _has_isoseq_preprocess_samples(rows: list[dict[str, str]]) -> bool:
+    return any(_row_needs_isoseq_preprocess(r) for r in rows)
+
+
+def _isoseq_preprocess_units(rows: list[dict[str, str]]) -> list[str]:
+    return [_unit_key(r) for r in rows if _row_needs_isoseq_preprocess(r)]
+
+
 def _row_has_fastq(row: dict[str, str]) -> bool:
-    return (not _sample_has_bam(row)) and bool(row.get("resolved_fastq_1", "").strip())
+    return (
+        (not _sample_has_bam(row))
+        and (not _row_has_pacbio_bam(row))
+        and bool(row.get("resolved_fastq_1", "").strip())
+    )
 
 
 def _row_has_sra(row: dict[str, str]) -> bool:
     return (
         (not _sample_has_bam(row))
+        and (not _row_has_pacbio_bam(row))
         and (not bool(row.get("resolved_fastq_1", "").strip()))
         and bool(row.get("sra_id", "").strip())
+        and (not bool(row.get("pacbio_stage", "").strip()))
     )
 
 
@@ -408,7 +530,7 @@ def _sra_units(rows: list[dict[str, str]]) -> list[str]:
 
 
 def _sample_needs_alignment(row: dict[str, str]) -> bool:
-    return _row_has_fastq(row) or _row_has_sra(row)
+    return _row_has_fastq(row) or _row_has_sra(row) or _row_needs_isoseq_preprocess(row)
 
 
 def _row_is_paired(row: dict[str, str]) -> bool:
@@ -604,6 +726,8 @@ def required_tools(config: Mapping[str, Any], samples: list[dict[str, str]]) -> 
     trim_cfg = _effective_trimming_config(config)
     trim_on = bool(trim_cfg.get("enabled", True))
     t_tool = str(trim_cfg.get("tool") or "fastp").strip().lower()
+    sr_rows = _short_rna_samples(samples)
+    q_active = _quantification_active(config, bool(sr_rows))
 
     if _has_sra_samples(samples):
         tools.add("sra_tools")
@@ -612,26 +736,31 @@ def required_tools(config: Mapping[str, Any], samples: list[dict[str, str]]) -> 
         if trim_on and t_tool:
             tools.add(t_tool)
     elif (
-        module_enabled(config, "quantification")
+        q_active
         and str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
         in {"salmon_fastq", "kallisto"}
         and trim_on
-        and any(_sample_needs_alignment(r) for r in _short_rna_samples(samples))
+        and any(_sample_needs_alignment(r) for r in sr_rows)
     ):
         if t_tool:
             tools.add(t_tool)
     if _long_align_samples(samples):
         tools.add("minimap2")
-    if module_enabled(config, "assembly") or config.get("route") == "augment_reference":
+    if _has_isoseq_preprocess_samples(samples):
+        tools.add("isoseq")
+    if module_enabled(config, "assembly") or config.get("route") in {
+        "augment_reference",
+        "prune_then_augment",
+    }:
         tools.add("stringtie")
-    if module_enabled(config, "quantification"):
+    if q_active:
         eng = str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
         if eng in {"salmon_bam", "salmon_fastq"}:
             tools.add("salmon")
         elif eng == "kallisto":
             tools.add("kallisto")
     cds_mod = _mod(config, "cds_calling")
-    if bool(cds_mod.get("enabled", True)):
+    if config.get("route") != "trim_reference" and bool(cds_mod.get("enabled", True)):
         cds_eng = str(cds_mod.get("engine", "native") or "native").strip().lower()
         if cds_eng in {"orfanage", "orfanage_then_td2"}:
             tools.add("orfanage")
@@ -765,9 +894,9 @@ def validate_resolved_config(
             errors.append(
                 f"Samples TSV is missing required column(s): {', '.join(missing_cols)}"
             )
-        if not ({"bam", "fastq_1", "sra_id"} & field_set):
+        if not ({"bam", "pacbio_bam", "fastq_1", "sra_id"} & field_set):
             errors.append(
-                "Samples TSV must include at least one input column ('bam', 'fastq_1', and/or 'sra_id')"
+                "Samples TSV must include at least one input column ('bam', 'pacbio_bam', 'fastq_1', and/or 'sra_id')"
             )
 
     if not samples:
@@ -812,6 +941,9 @@ def validate_resolved_config(
             )
 
         bam_p = row.get("resolved_bam", "")
+        pb_bam_p = row.get("resolved_pacbio_bam", "")
+        raw_pb_stage = row.get("raw_pacbio_stage", "").strip()
+        pb_stage = row.get("pacbio_stage", "").strip()
         fq1_p = row.get("resolved_fastq_1", "")
         fq2_p = row.get("resolved_fastq_2", "")
         sra = row.get("sra_id", "").strip()
@@ -828,15 +960,70 @@ def validate_resolved_config(
             errors.append(
                 f"Sample '{sid}' has invalid layout '{raw_layout}' (expected single or paired)"
             )
-
-        if not bam_p and not fq1_p and not sra:
+        if raw_pb_stage and pb_stage not in ALLOWED_PACBIO_STAGES:
             errors.append(
-                f"Sample '{sid}' must provide a 'bam' path, a 'fastq_1' path, or an 'sra_id'"
+                f"Sample '{sid}' has invalid pacbio_stage '{raw_pb_stage}' "
+                f"(expected one of {sorted(ALLOWED_PACBIO_STAGES)})"
             )
-        if bam_p and not Path(bam_p).exists():
-            warnings.append(
-                f"BAM path for sample '{sid}' does not exist yet: {row.get('bam')}"
+
+        if not bam_p and not pb_bam_p and not fq1_p and not sra:
+            errors.append(
+                f"Sample '{sid}' must provide a 'bam' path, a 'pacbio_bam' path, a 'fastq_1' path, or an 'sra_id'"
             )
+
+        if pb_bam_p:
+            if role != "long_rna":
+                errors.append(
+                    f"Sample '{sid}' sets pacbio_bam, which is valid only for assay_role='long_rna' (got '{role}')"
+                )
+            if bam_p or fq1_p or fq2_p or sra:
+                errors.append(
+                    f"Sample '{sid}' cannot combine 'pacbio_bam' with 'bam', 'fastq_1', 'fastq_2', or 'sra_id' on the same row"
+                )
+            if not Path(pb_bam_p).exists():
+                warnings.append(
+                    f"PacBio BAM path for sample '{sid}' does not exist yet: {row.get('pacbio_bam')}"
+                )
+            else:
+                pb_info = _inspect_bam_n_ref(pb_bam_p)
+                if pb_info.get("is_bam") and int(pb_info.get("n_ref", 0)) > 0:
+                    errors.append(
+                        f"Sample '{sid}' supplied an aligned genome BAM ({pb_info['n_ref']} @SQ reference contigs) "
+                        f"in column 'pacbio_bam': {row.get('pacbio_bam')}. Move pre-aligned genome BAMs to column 'bam'."
+                    )
+
+        if raw_pb_stage and not pb_bam_p:
+            if role != "long_rna":
+                errors.append(
+                    f"Sample '{sid}' sets pacbio_stage='{raw_pb_stage}', which is valid only for assay_role='long_rna'"
+                )
+            if bam_p:
+                errors.append(
+                    f"Sample '{sid}' cannot combine 'pacbio_stage' with pre-aligned genome 'bam' (use 'pacbio_bam' for unaligned PacBio BAMs)"
+                )
+            elif fq1_p:
+                errors.append(
+                    f"Sample '{sid}' cannot combine 'pacbio_stage' with 'fastq_1'; PacBio ccs/lima/isoseq refine require BAM metadata/tags "
+                    "(use 'pacbio_bam' for unaligned PacBio BAMs, or leave 'pacbio_stage' blank to align pre-refined FASTQs directly)"
+                )
+            elif sra and pb_stage == "auto":
+                errors.append(
+                    f"Sample '{sid}' sets sra_id='{sra}' with pacbio_stage='auto'; specify an explicit pacbio_stage "
+                    f"({sorted(EXPLICIT_PACBIO_STAGES)}) so Snakemake can plan the static DAG before download"
+                )
+
+        if bam_p:
+            if not Path(bam_p).exists():
+                warnings.append(
+                    f"BAM path for sample '{sid}' does not exist yet: {row.get('bam')}"
+                )
+            else:
+                b_info = _inspect_bam_n_ref(bam_p)
+                if b_info.get("is_bam") and int(b_info.get("n_ref", 0)) == 0:
+                    errors.append(
+                        f"Sample '{sid}' supplied an unaligned BAM (0 @SQ reference contigs) in column 'bam': {row.get('bam')}. "
+                        "Pre-aligned genome BAMs belong in 'bam'; move unaligned PacBio movie BAMs (subreads/HiFi/FLNC) to column 'pacbio_bam'."
+                    )
         if _row_has_fastq(row):
             if not Path(fq1_p).exists():
                 warnings.append(
@@ -851,7 +1038,7 @@ def validate_resolved_config(
                     warnings.append(
                         f"FASTQ R2 path for sample '{sid}' does not exist yet: {row.get('fastq_2')}"
                     )
-        elif _row_has_sra(row):
+        elif _row_has_sra(row) or _row_has_pacbio_sra(row):
             if role == "long_rna" and sra_layout == "paired":
                 errors.append(
                     f"Long-read SRA sample '{sid}' ('long_rna') cannot use sra_layout='paired'"
@@ -886,14 +1073,29 @@ def validate_resolved_config(
 
     sr_rows = _short_rna_samples(samples)
     lr_rows = _long_rna_samples(samples)
+    has_sr = bool(sr_rows)
 
-    if module_enabled(config, "quantification") or module_enabled(config, "jcc_evaluation"):
-        if not sr_rows:
-            errors.append(
-                "At least one 'short_rna' sample is required when quantification or jcc_evaluation is enabled"
-            )
+    q_state = _module_tri_state(config, "quantification", default="false")
+    j_state = _module_tri_state(config, "jcc_evaluation", default="false")
+    if q_state not in {"true", "false", "auto"}:
+        errors.append(
+            f"modules.quantification.enabled must be auto, true, or false (got '{_mod(config, 'quantification').get('enabled')}')"
+        )
+    if j_state not in {"true", "false", "auto"}:
+        errors.append(
+            f"modules.jcc_evaluation.enabled must be auto, true, or false (got '{_mod(config, 'jcc_evaluation').get('enabled')}')"
+        )
 
-    if module_enabled(config, "quantification"):
+    if (q_state == "true" or j_state == "true") and not sr_rows:
+        errors.append(
+            "At least one 'short_rna' sample is required when quantification or jcc_evaluation is enabled"
+        )
+    if _jcc_evaluation_active(config, has_sr) and q_state == "false":
+        errors.append(
+            "modules.jcc_evaluation requires modules.quantification.enabled to be true or auto"
+        )
+
+    if _quantification_active(config, has_sr):
         q_eng = str(_mod(config, "quantification").get("engine", "salmon_bam")).lower()
         if q_eng not in ALLOWED_QUANT_ENGINES:
             errors.append(
@@ -906,8 +1108,61 @@ def validate_resolved_config(
                         f"short_rna sample '{sr['sample_id']}' requires fastq_1 or sra_id when quantification.engine is '{q_eng}'"
                     )
 
-    if route == "prune_reference" and not module_enabled(config, "pruning"):
-        errors.append("Route 'prune_reference' requires modules.pruning.enabled: true")
+    if route in {"prune_reference", "prune_then_augment"} and not module_enabled(
+        config, "pruning"
+    ):
+        errors.append(f"Route '{route}' requires modules.pruning.enabled: true")
+
+    if route == "trim_reference":
+        tt_state = _module_tri_state(config, "terminal_trimming", default="true")
+        if tt_state != "true":
+            errors.append(
+                "Route 'trim_reference' requires modules.terminal_trimming.enabled: true"
+            )
+        if module_enabled(config, "assembly"):
+            errors.append(
+                "Route 'trim_reference' preserves fixed reference transcripts 1-to-1 and cannot enable modules.assembly"
+            )
+        if samples and not sr_rows and not lr_rows and not module_enabled(config, "end_calling"):
+            errors.append(
+                "Route 'trim_reference' with only end_5p/end_3p samples requires modules.end_calling.enabled: true"
+            )
+
+    tt_cfg = _mod(config, "terminal_trimming")
+    if tt_cfg and bool(tt_cfg.get("enabled", True)):
+        tt_ends = str(tt_cfg.get("ends", "auto") or "auto").strip().lower()
+        if tt_ends not in ALLOWED_TERMINAL_TRIM_ENDS:
+            errors.append(
+                f"terminal_trimming.ends must be one of {sorted(ALLOWED_TERMINAL_TRIM_ENDS)}, got '{tt_ends}'"
+            )
+        if "allow_extension" in tt_cfg and not isinstance(
+            tt_cfg.get("allow_extension"), bool
+        ):
+            errors.append("terminal_trimming.allow_extension must be true or false")
+        try:
+            if int(tt_cfg.get("min_trim_bp", 75)) < 1:
+                errors.append("terminal_trimming.min_trim_bp must be >= 1")
+        except (TypeError, ValueError):
+            errors.append("terminal_trimming.min_trim_bp must be an integer >= 1")
+        for depth_key, def_d in (
+            ("min_proximal_sr_depth", 20.0),
+            ("min_proximal_lr_depth", 10.0),
+        ):
+            try:
+                if float(tt_cfg.get(depth_key, def_d)) <= 0.0:
+                    errors.append(f"terminal_trimming.{depth_key} must be > 0")
+            except (TypeError, ValueError):
+                errors.append(f"terminal_trimming.{depth_key} must be a positive number")
+        try:
+            u_val = float(tt_cfg.get("min_distal_peak_usage", 0.15))
+            if not (0.0 < u_val <= 1.0):
+                errors.append(
+                    "terminal_trimming.min_distal_peak_usage must be in (0.0, 1.0]"
+                )
+        except (TypeError, ValueError):
+            errors.append(
+                "terminal_trimming.min_distal_peak_usage must be a float in (0.0, 1.0]"
+            )
 
     if module_enabled(config, "pruning"):
         unexp = str(
@@ -918,10 +1173,10 @@ def validate_resolved_config(
                 f"pruning.unexpressed_genes must be one of {sorted(ALLOWED_UNEXPRESSED_POLICIES)}, got '{unexp}'"
             )
 
-    if route == "augment_reference":
+    if route in {"augment_reference", "prune_then_augment"}:
         if not module_enabled(config, "assembly"):
             errors.append(
-                "Route 'augment_reference' requires modules.assembly.enabled: true"
+                f"Route '{route}' requires modules.assembly.enabled: true"
             )
         else:
             asm = _mod(config, "assembly")
@@ -946,6 +1201,12 @@ def validate_resolved_config(
                 errors.append(
                     f"assembly.merger.engine must be one of {sorted(ALLOWED_MERGER_ENGINES)}, got '{m_eng}'"
                 )
+
+    jcc_cfg = _mod(config, "jcc_evaluation")
+    if "score_pruned_stage" in jcc_cfg and not isinstance(
+        jcc_cfg.get("score_pruned_stage"), bool
+    ):
+        errors.append("jcc_evaluation.score_pruned_stage must be true or false")
 
     aln_cfg = _mod(config, "alignment")
     if aln_cfg:
@@ -980,6 +1241,65 @@ def validate_resolved_config(
 
     _validate_tool_extras(config, errors)
     _validate_trimming_and_adapters(config, samples, errors, warnings)
+
+    pb_units = [r for r in samples if _row_needs_isoseq_preprocess(r)]
+    raw_iso_mod = (config.get("modules") or {}).get("isoseq_preprocess")
+    iso_cfg = dict(raw_iso_mod) if isinstance(raw_iso_mod, Mapping) else {}
+    raw_iso_en = iso_cfg.get("enabled", "auto")
+    if not isinstance(raw_iso_en, bool) and str(raw_iso_en).strip().lower() not in {
+        "auto",
+        "true",
+        "false",
+        "yes",
+        "no",
+        "1",
+        "0",
+    }:
+        errors.append(
+            f"modules.isoseq_preprocess.enabled must be auto, true, or false (got '{raw_iso_en}')"
+        )
+    iso_disabled = (
+        isinstance(raw_iso_mod, Mapping)
+        and "enabled" in raw_iso_mod
+        and (
+            (isinstance(raw_iso_en, bool) and not raw_iso_en)
+            or str(raw_iso_en).strip().lower() in {"false", "no", "0", "off"}
+        )
+    )
+    if pb_units and iso_disabled:
+        errors.append(
+            "One or more samples require PacBio preprocessing ('pacbio_bam' or 'sra_id' + 'pacbio_stage'), "
+            "but modules.isoseq_preprocess.enabled is set to false"
+        )
+    try:
+        if int(iso_cfg.get("ccs_chunks", 8)) < 1:
+            errors.append("modules.isoseq_preprocess.ccs_chunks must be >= 1")
+    except (TypeError, ValueError):
+        errors.append("modules.isoseq_preprocess.ccs_chunks must be an integer >= 1")
+    try:
+        rq_val = float(iso_cfg.get("ccs_min_rq", 0.99))
+        if not (0.0 < rq_val <= 1.0):
+            errors.append("modules.isoseq_preprocess.ccs_min_rq must be in (0.0, 1.0]")
+    except (TypeError, ValueError):
+        errors.append("modules.isoseq_preprocess.ccs_min_rq must be a float in (0.0, 1.0]")
+
+    for fasta_key, presets in (
+        ("primers_fasta", {"auto", "standard", "isoseq_standard", "isoseq_v2"}),
+        ("kinnex_adapters_fasta", {"auto", "mas8", "mas16"}),
+    ):
+        raw_fa = str(iso_cfg.get(fasta_key, "auto") or "auto").strip()
+        if raw_fa.lower() not in presets:
+            fa_p = _resolve_ref_path(config, raw_fa)
+            if fa_p is not None and not fa_p.exists():
+                warnings.append(
+                    f"Custom modules.isoseq_preprocess.{fasta_key} path does not exist yet: {raw_fa}"
+                )
+
+    if pb_units and sys.platform == "darwin":
+        warnings.append(
+            "PacBio preprocessing tools (pbccs, pbskera, lima, isoseq) on Bioconda are compiled for linux-64; "
+            "macOS runs require Linux container execution (Docker/Apptainer) or a Linux host."
+        )
 
     end_cfg = _mod(config, "end_calling")
     if end_cfg:
@@ -1284,6 +1604,20 @@ def command_explain(args: argparse.Namespace) -> int:
         )
         return 0
 
+    if args.topic == "isoseq_preprocess" and "isoseq_preprocess" not in (resolved.get("modules") or {}):
+        default_iso = {
+            "enabled": "auto",
+            "ccs_chunks": 8,
+            "ccs_min_rq": 0.99,
+            "primers_fasta": "auto",
+            "kinnex_adapters_fasta": "auto",
+            "require_polya": True,
+            "min_polya_length": 20,
+        }
+        print(f"# Effective isoseq_preprocess settings (derived from {meta['run_config']}):")
+        print(yaml.safe_dump({"isoseq_preprocess": default_iso}, sort_keys=False).rstrip())
+        return 0
+
     if args.topic and args.topic in (resolved.get("modules") or {}):
         print(f"# Module '{args.topic}' (defined in {meta['run_config']}):")
         print(
@@ -1303,27 +1637,48 @@ def command_explain(args: argparse.Namespace) -> int:
             f"Unknown explain topic '{args.topic}'. Expected a module name, 'reference', or 'tool <name>'."
         )
 
+    has_sr_explain = bool(_short_rna_samples(rows))
     used_tools = required_tools(resolved, rows)
     inactive_tools = sorted(set(meta["tool_files"]) - set(used_tools))
     enabled_mods = [
         m
         for m in (resolved.get("modules") or {})
-        if (m == "alignment") or module_enabled(resolved, m)
+        if (m == "alignment")
+        or (
+            m == "isoseq_preprocess"
+            and (
+                str(_mod(resolved, m).get("enabled", "auto")).lower() == "true"
+                or (
+                    str(_mod(resolved, m).get("enabled", "auto")).lower() == "auto"
+                    and _has_isoseq_preprocess_samples(rows)
+                )
+            )
+        )
+        or (m == "quantification" and _quantification_active(resolved, has_sr_explain))
+        or (m == "jcc_evaluation" and _jcc_evaluation_active(resolved, has_sr_explain))
+        or (
+            m not in {"isoseq_preprocess", "quantification", "jcc_evaluation"}
+            and module_enabled(resolved, m)
+        )
     ]
+    if "isoseq_preprocess" not in enabled_mods and _has_isoseq_preprocess_samples(rows):
+        enabled_mods.insert(0, "isoseq_preprocess")
     n_samples = len(_sample_ids(rows))
     n_bam = len(_prealigned_bam_samples(rows))
     n_sr_fq = len(_short_align_samples(rows))
     n_lr_fq = len(_long_align_samples(rows))
     n_sra = len(_sra_units(rows))
+    n_pb = len(_isoseq_preprocess_units(rows))
     fq_label = "FASTQ/SRA" if n_sra else "FASTQ"
     sra_note = f", {n_sra} SRA unit(s)" if n_sra else ""
+    pb_note = f", {n_pb} PacBio preprocess unit(s)" if n_pb else ""
 
     print(f"Active pointer : {meta['configfile']}")
     print(f"Run config     : {meta['run_config']}")
     print(f"Route          : {resolved.get('route')}")
     print(
         f"Samples TSV    : {resolved.get('samples')} "
-        f"({n_samples} samples / {len(rows)} unit rows: {n_bam} BAM, {n_sr_fq} short-read {fq_label}, {n_lr_fq} long-read {fq_label}{sra_note})"
+        f"({n_samples} samples / {len(rows)} unit rows: {n_bam} BAM, {n_sr_fq} short-read {fq_label}, {n_lr_fq} long-read {fq_label}{sra_note}{pb_note})"
     )
     print(f"Reference YAML : {meta['reference_file']}")
     print(f"Results dir    : {resolved.get('results_dir')}")
@@ -1369,7 +1724,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--route", default=None, help="Route name when listing recipes.")
 
     p_init = sub.add_parser("init-run", help="Materialize editable files for a new run.")
-    p_init.add_argument("--route", required=True, help="Cleaning route (prune_reference or augment_reference).")
+    p_init.add_argument(
+        "--route",
+        required=True,
+        help="Cleaning route (prune_reference, augment_reference, prune_then_augment, or trim_reference).",
+    )
     p_init.add_argument("--recipe", required=True, help="Recipe name within the route.")
     p_init.add_argument("--genome", required=True, help="Reference genome slug (e.g. hg38).")
     p_init.add_argument("--run-name", required=True, help="Unique name for this run.")

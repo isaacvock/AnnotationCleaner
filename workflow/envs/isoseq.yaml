@@ -1,0 +1,14 @@
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python >=3.10
+  - pbccs >=6.4.0
+  - pbskera >=1.0.0
+  - lima >=2.9.0
+  - isoseq >=4.0.0
+  - pbbam >=2.4.0
+  - samtools >=1.18
+  - curl
+  - pigz

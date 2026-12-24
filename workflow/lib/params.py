@@ -6,6 +6,7 @@ from typing import Any
 
 MULTI_STAGE_TOOL_SECTIONS: dict[str, set[str]] = {
     "cutadapt": {"demultiplex", "trim"},
+    "isoseq": {"ccs", "skera", "lima", "refine"},
     "kallisto": {"index", "quant"},
     "minimap2": {"index", "align"},
     "samtools": {"sort", "collate", "filter"},
@@ -527,6 +528,8 @@ def effective_minimap2_preset(config: Mapping[str, Any], sample_row: dict[str, s
     mod_p = str(alignment_module_config(config).get("long_read_preset", "auto") or "auto").strip().lower()
     if mod_p and mod_p != "auto":
         return mod_p
+    if bool(sample_row.get("uses_isoseq_preprocess")):
+        return "splice:hq"
     prof = tool_profile(config, "minimap2")
     params = prof.get("params") if isinstance(prof.get("params"), dict) else {}
     tool_p = str(params.get("preset", "splice") or "splice").strip().lower()
@@ -568,11 +571,17 @@ def render_minimap2_align_args(config: Mapping[str, Any], sample_row: dict[str, 
             args.append("-uf")
 
     args.append("--MD")
+    if bool(sample_row.get("uses_isoseq_preprocess")):
+        # Copy pt:i:<polyAlen> FASTQ header comments emitted by isoseq_preprocess into aligned SAM/BAM records
+        args.append("-y")
     if not bool(params.get("secondary", False)):
         args.append("--secondary=no")
     max_intron = str(params.get("max_intron_len", "200k") or "").strip()
     if max_intron:
         args.extend(["-G", max_intron])
+    minibatch = str(params.get("minibatch_size", "1G") or "").strip()
+    if minibatch:
+        args.extend(["-K", minibatch])
     if alignment_splice_guide_enabled(config) and params.get("junc_bonus") is not None:
         args.extend(["--junc-bonus", str(int(params["junc_bonus"]))])
 
@@ -668,3 +677,127 @@ def render_td2_predict_args(config: Mapping[str, Any]) -> str:
     if extra:
         args.append(extra)
     return " ".join(args)
+
+
+def isoseq_preprocess_module_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    raw = (config.get("modules") or {}).get("isoseq_preprocess")
+    cfg = dict(raw) if isinstance(raw, Mapping) else {}
+    cfg.setdefault("enabled", "auto")
+    cfg.setdefault("ccs_chunks", 8)
+    cfg.setdefault("ccs_min_rq", 0.99)
+    cfg.setdefault("primers_fasta", "auto")
+    cfg.setdefault("kinnex_adapters_fasta", "auto")
+    cfg.setdefault("require_polya", True)
+    cfg.setdefault("min_polya_length", 20)
+    return cfg
+
+
+def isoseq_preprocess_explicitly_disabled(config: Mapping[str, Any]) -> bool:
+    raw = (config.get("modules") or {}).get("isoseq_preprocess")
+    if not isinstance(raw, Mapping) or "enabled" not in raw:
+        return False
+    val = raw.get("enabled")
+    if isinstance(val, bool):
+        return not val
+    return str(val).strip().lower() in {"false", "no", "0", "off"}
+
+
+def isoseq_ccs_chunks(config: Mapping[str, Any]) -> int:
+    mod = isoseq_preprocess_module_config(config)
+    try:
+        return max(1, int(mod.get("ccs_chunks", 8)))
+    except (TypeError, ValueError):
+        return 8
+
+
+def render_pbccs_args(config: Mapping[str, Any]) -> str:
+    mod = isoseq_preprocess_module_config(config)
+    prof = tool_profile(config, "isoseq")
+    params = prof.get("params") if isinstance(prof.get("params"), Mapping) else {}
+    ccs_p = params.get("ccs") if isinstance(params.get("ccs"), Mapping) else {}
+
+    min_rq = mod.get("ccs_min_rq", ccs_p.get("min_rq", 0.99))
+    min_passes = ccs_p.get("min_passes", 3)
+    args: list[str] = []
+    if min_rq is not None and str(min_rq).strip() != "":
+        args.extend(["--min-rq", str(float(min_rq))])
+    if min_passes is not None and str(min_passes).strip() != "":
+        args.extend(["--min-passes", str(int(min_passes))])
+    extra = module_tool_extra(config, "isoseq_preprocess", "isoseq", section="ccs")
+    if extra:
+        args.append(extra)
+    return " ".join(args)
+
+
+def render_skera_args(config: Mapping[str, Any]) -> str:
+    extra = module_tool_extra(config, "isoseq_preprocess", "isoseq", section="skera")
+    return extra.strip()
+
+
+def render_lima_isoseq_args(config: Mapping[str, Any]) -> str:
+    prof = tool_profile(config, "isoseq")
+    params = prof.get("params") if isinstance(prof.get("params"), Mapping) else {}
+    lima_p = params.get("lima") if isinstance(params.get("lima"), Mapping) else {}
+    args: list[str] = ["--isoseq"]
+    if bool(lima_p.get("peek_guess", True)):
+        args.append("--peek-guess")
+    extra = module_tool_extra(config, "isoseq_preprocess", "isoseq", section="lima")
+    if extra:
+        args.append(extra)
+    return " ".join(args)
+
+
+def render_isoseq_refine_args(config: Mapping[str, Any]) -> str:
+    mod = isoseq_preprocess_module_config(config)
+    prof = tool_profile(config, "isoseq")
+    params = prof.get("params") if isinstance(prof.get("params"), Mapping) else {}
+    ref_p = params.get("refine") if isinstance(params.get("refine"), Mapping) else {}
+
+    req_polya = mod.get("require_polya")
+    if req_polya is None:
+        req_polya = ref_p.get("require_polya", True)
+    min_polya = mod.get("min_polya_length")
+    if min_polya is None:
+        min_polya = ref_p.get("min_polya_length", 20)
+
+    args: list[str] = []
+    if bool(req_polya):
+        args.append("--require-polya")
+    if min_polya is not None and str(min_polya).strip() != "":
+        args.extend(["--min-polya-length", str(max(0, int(min_polya)))])
+    extra = module_tool_extra(config, "isoseq_preprocess", "isoseq", section="refine")
+    if extra:
+        args.append(extra)
+    return " ".join(args)
+
+
+def module_tri_state(config: Mapping[str, Any], name: str, default: str = "false") -> str:
+    """Normalize a module's `enabled` setting to `'true'`, `'false'`, `'auto'`, or raw invalid lowercase string."""
+    mod = (config.get("modules") or {}).get(name)
+    if not isinstance(mod, Mapping) or "enabled" not in mod:
+        return default
+    val = mod.get("enabled")
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if val is None:
+        return "false"
+    s = str(val).strip().lower()
+    if s in {"true", "yes", "1", "on"}:
+        return "true"
+    if s in {"false", "no", "0", "off", ""}:
+        return "false"
+    if s == "auto":
+        return "auto"
+    return s
+
+
+def jcc_evaluation_active(config: Mapping[str, Any], has_short_rna: bool) -> bool:
+    st = module_tri_state(config, "jcc_evaluation", default="false")
+    return st == "true" or (st == "auto" and has_short_rna)
+
+
+def quantification_active(config: Mapping[str, Any], has_short_rna: bool) -> bool:
+    if jcc_evaluation_active(config, has_short_rna):
+        return True
+    st = module_tri_state(config, "quantification", default="false")
+    return st == "true" or (st == "auto" and has_short_rna)

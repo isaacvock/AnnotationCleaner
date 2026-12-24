@@ -18,7 +18,7 @@ def _unit_guide_gtf(wc):
     u = STRINGTIE_UNIT_BY_ID[wc.unit]
     if ASSEMBLY_MODE == "two_stage_lr_then_sr" and u["stage_pass"] == "primary":
         return [f"{RESULTS_DIR}/annotations/lr_preguide.gtf"]
-    return [STAGE0_GTF]
+    return [STRINGTIE_GUIDE_GTF]
 
 
 rule stringtie_assemble_unit:
@@ -72,7 +72,7 @@ if ASSEMBLY_MODE == "two_stage_lr_then_sr":
                 f"{RESULTS_DIR}/assemblies/{u['unit_id']}.gtf"
                 for u in LR_PREGUIDE_UNITS
             ],
-            guide=([STAGE0_GTF] if USE_REFERENCE_GUIDE else [])
+            guide=([STRINGTIE_GUIDE_GTF] if USE_REFERENCE_GUIDE else [])
         output:
             gtf=f"{RESULTS_DIR}/annotations/lr_preguide.gtf",
             report=f"{RESULTS_DIR}/audit/lr_preguide_merge_report.tsv"
@@ -81,14 +81,14 @@ if ASSEMBLY_MODE == "two_stage_lr_then_sr":
         threads:
             rule_res("merge_assemblies", "threads", 4)
         resources:
-            mem_mb=rule_res("merge_assemblies", "mem_mb", 12000),
+            mem_mb=rule_res("merge_assemblies", "mem_mb", 24000),
             runtime_min=rule_res("merge_assemblies", "runtime_min", 120)
         conda:
             workflow_file("envs/annotcleaner.yaml")
         params:
             cli=stage_annotcleaner_cli(),
             cfg=ACTIVE_CONFIGFILE,
-            guide_arg=(f"--guide-gtf '{STAGE0_GTF}'" if USE_REFERENCE_GUIDE else ""),
+            guide_arg=(f"--guide-gtf '{STRINGTIE_GUIDE_GTF}'" if USE_REFERENCE_GUIDE else ""),
             unit_kv=[
                 f"{u['unit_id']}={RESULTS_DIR}/assemblies/{u['unit_id']}.gtf"
                 for u in LR_PREGUIDE_UNITS
@@ -114,7 +114,7 @@ if MERGER_ENGINE == "stringtie":
                 f"{RESULTS_DIR}/assemblies/{u['unit_id']}.gtf"
                 for u in PRIMARY_STRINGTIE_UNITS
             ],
-            guide=([STAGE0_GTF] if USE_REFERENCE_GUIDE else [])
+            guide=([STRINGTIE_GUIDE_GTF] if USE_REFERENCE_GUIDE else [])
         output:
             gtf=temp(f"{RESULTS_DIR}/assemblies/_stringtie_raw_merged.gtf")
         log:
@@ -122,13 +122,13 @@ if MERGER_ENGINE == "stringtie":
         threads:
             rule_res("merge_assemblies", "threads", 4)
         resources:
-            mem_mb=rule_res("merge_assemblies", "mem_mb", 12000),
+            mem_mb=rule_res("merge_assemblies", "mem_mb", 24000),
             runtime_min=rule_res("merge_assemblies", "runtime_min", 120)
         conda:
             workflow_file("envs/stringtie.yaml")
         params:
             st_bin=lambda wc: stringtie_binary(config),
-            guide_arg=(f"-G '{STAGE0_GTF}'" if USE_REFERENCE_GUIDE else ""),
+            guide_arg=(f"-G '{STRINGTIE_GUIDE_GTF}'" if USE_REFERENCE_GUIDE else ""),
             extra=lambda wc: tool_extra(config, "stringtie", section="merge")
         shell:
             """
@@ -141,7 +141,7 @@ if MERGER_ENGINE == "stringtie":
     rule route_b_postprocess_stringtie_merge:
         input:
             merged_raw=f"{RESULTS_DIR}/assemblies/_stringtie_raw_merged.gtf",
-            guide=STAGE0_GTF,
+            guide=MERGE_BACKBONE_GTF,
             digests=[
                 f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz"
                 for sid in sorted(set(SHORT_RNA_IDS) | set(LONG_RNA_IDS))
@@ -156,7 +156,7 @@ if MERGER_ENGINE == "stringtie":
         threads:
             rule_res("merge_assemblies", "threads", 4)
         resources:
-            mem_mb=rule_res("merge_assemblies", "mem_mb", 12000),
+            mem_mb=rule_res("merge_assemblies", "mem_mb", 24000),
             runtime_min=rule_res("merge_assemblies", "runtime_min", 120)
         conda:
             workflow_file("envs/annotcleaner.yaml")
@@ -186,7 +186,7 @@ else:
                 f"{RESULTS_DIR}/assemblies/{u['unit_id']}.gtf"
                 for u in PRIMARY_STRINGTIE_UNITS
             ],
-            guide=STAGE0_GTF,
+            guide=MERGE_BACKBONE_GTF,
             digests=[
                 f"{RESULTS_DIR}/cache/bam_digest/{sid}.digest.npz"
                 for sid in sorted(set(SHORT_RNA_IDS) | set(LONG_RNA_IDS))
@@ -201,14 +201,14 @@ else:
         threads:
             rule_res("merge_assemblies", "threads", 4)
         resources:
-            mem_mb=rule_res("merge_assemblies", "mem_mb", 12000),
+            mem_mb=rule_res("merge_assemblies", "mem_mb", 24000),
             runtime_min=rule_res("merge_assemblies", "runtime_min", 120)
         conda:
             workflow_file("envs/annotcleaner.yaml")
         params:
             cli=stage_annotcleaner_cli(),
             cfg=ACTIVE_CONFIGFILE,
-            guide_arg=(f"--guide-gtf '{STAGE0_GTF}'" if USE_REFERENCE_GUIDE else ""),
+            guide_arg=(f"--guide-gtf '{MERGE_BACKBONE_GTF}'" if USE_REFERENCE_GUIDE else ""),
             digest_dir=f"{RESULTS_DIR}/cache/bam_digest",
             peaks_arg=(f"--peaks-json '{PEAKS_CATALOG_JSON}'" if END_CALLING_ACTIVE else ""),
             unit_kv=[

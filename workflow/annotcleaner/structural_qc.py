@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import pandas as pd
 import pyfaidx
 
-from .bam_digest import SampleBamDigest
+from .bam_digest import DigestInput, open_digest
 from .end_caller import CANONICAL_CPA_MOTIFS, VARIANT_CPA_MOTIFS, EndPeakCatalog
 from .gtf_graph import (
     GeneLocus,
@@ -485,24 +485,25 @@ def classify_transcriptome_structure(
     guide_gtf: Optional[TranscriptomeGTF] = None,
     catalog_gtf: Optional[TranscriptomeGTF] = None,
     fasta_path: Optional[str | Path] = None,
-    short_digests: Sequence[SampleBamDigest] = (),
+    short_digests: Sequence[DigestInput] = (),
     peak_catalog: Optional[EndPeakCatalog] = None,
     annotate_gtf_attrs: bool = True,
 ) -> pd.DataFrame:
     """Classify every transcript in `target_gtf` into SQANTI3's 9 structural categories + artifact/ORF metrics."""
     ref_idx = ReferenceSpliceIndex.build(guide_gtf, catalog_gtf)
 
-    # Aggregate max single-sample unique SJ counts across short_digests
+    # Aggregate max single-sample unique SJ counts across short_digests (SJ-only, zero RLE decompression)
     sj_max_uniq: Dict[Tuple[str, int, int, str], float] = collections.defaultdict(float)
-    for dig in short_digests:
-        for (chrom, js1, je1, st), (u_c, _) in dig.sj_table.items():
-            if st in ("+", "-"):
-                if u_c > sj_max_uniq[(chrom, js1, je1, st)]:
-                    sj_max_uniq[(chrom, js1, je1, st)] = u_c
-            else:
-                for sc in ("+", "-"):
-                    if u_c > sj_max_uniq[(chrom, js1, je1, sc)]:
-                        sj_max_uniq[(chrom, js1, je1, sc)] = u_c
+    if short_digests:
+        target_wl: Dict[Tuple[str, str], Set[Tuple[int, int]]] = collections.defaultdict(set)
+        for tx in target_gtf.iter_transcripts():
+            if tx.is_multi_exon:
+                target_wl[(tx.chrom, tx.strand)].update(tx.introns)
+        for dig_ref in short_digests:
+            dig = open_digest(dig_ref, load_rle=False, load_sjs=True, load_ends=False)
+            dig.accumulate_sjs(uniq_max_map=sj_max_uniq, whitelist_by_cs=target_wl)
+            del dig
+        del target_wl
 
     # Index called TSS / CPAS cluster ranges per (chrom, strand)
     tss_ranges_by_cs: Dict[Tuple[str, str], List[Tuple[int, int]]] = collections.defaultdict(list)

@@ -7,6 +7,7 @@ routes:
       - fastp
       - cutadapt
       - sra_tools
+      - isoseq
       - star
       - minimap2
       - samtools
@@ -30,6 +31,7 @@ routes:
       - fastp
       - cutadapt
       - sra_tools
+      - isoseq
       - star
       - minimap2
       - samtools
@@ -50,4 +52,59 @@ routes:
       clean_multimodal:
         description: "Full multimodal augmentation combining clean guide, short/long RNA-seq StringTie3, 5'-TSS/3'-CPAS end calling, catalog_gtf CDS rescue, and fastJCC surgery."
         run_template: recipes/augment_clean_multimodal.yaml
+        sample_template: samples/multimodal_sr_lr_ends.tsv
+
+  prune_then_augment:
+    description: "Route C: Prune unsupported isoforms from a comprehensive reference (e.g., full GENCODE), then use the expressed pruned annotation to guide StringTie3 augmentation, catalog ID/CDS promotion, and fastJCC surgery."
+    toolbox:
+      - fastp
+      - cutadapt
+      - sra_tools
+      - isoseq
+      - star
+      - minimap2
+      - samtools
+      - stringtie
+      - salmon
+      - kallisto
+      - orfanage
+      - td2
+    recipes:
+      prune_augment_sr:
+        description: "Prune comprehensive reference with short-read RNA-seq, augment expressed loci with StringTie3, and refine with fastJCC."
+        run_template: recipes/prune_augment_sr.yaml
+        sample_template: samples/short_read_only.tsv
+      prune_augment_lr_or_mix:
+        description: "Prune comprehensive reference with pooled short/long evidence, augment with long-read (-L) and/or paired (--mix) StringTie3, and refine with fastJCC."
+        run_template: recipes/prune_augment_lr_or_mix.yaml
+        sample_template: samples/multimodal_sr_lr_ends.tsv
+      prune_augment_multimodal:
+        description: "Prune comprehensive reference, then run full multimodal StringTie3 augmentation with short/long RNA-seq, 5'-TSS/3'-CPAS end calling, and fastJCC surgery."
+        run_template: recipes/prune_augment_multimodal.yaml
+        sample_template: samples/multimodal_sr_lr_ends.tsv
+
+  trim_reference:
+    description: "Route D: Strictly 1-to-1 power-gated terminal UTR trimming of a fixed minimal reference (e.g., MANE Select) using short-read, long-read, and/or 5'/3'-end sequencing, leaving under-powered and full-length isoforms untouched."
+    toolbox:
+      - fastp
+      - cutadapt
+      - sra_tools
+      - isoseq
+      - star
+      - minimap2
+      - samtools
+      - salmon
+      - kallisto
+    recipes:
+      mane_sr:
+        description: "Trim well-powered overextended 3' UTRs on a MANE-Select / fixed reference using short-read RNA-seq + 2-stage fastJCC QC."
+        run_template: recipes/trim_mane_sr.yaml
+        sample_template: samples/short_read_only.tsv
+      mane_lr_or_mix:
+        description: "Trim well-powered 3' UTRs on a MANE-Select / fixed reference using long-read RNA-seq alone or paired with short-read RNA-seq."
+        run_template: recipes/trim_mane_lr_or_mix.yaml
+        sample_template: samples/multimodal_sr_lr_ends.tsv
+      mane_multimodal:
+        description: "Trim well-powered 3' UTRs (and 5' UTRs when orthogonal 5'-end evidence is present) combining 5'/3'-end seq, long-read, and/or short-read RNA-seq."
+        run_template: recipes/trim_mane_multimodal.yaml
         sample_template: samples/multimodal_sr_lr_ends.tsv
